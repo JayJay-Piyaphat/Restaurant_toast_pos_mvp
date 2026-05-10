@@ -1,0 +1,98 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+:root[data-theme="light"] {
+  --bg:           oklch(0.992 0.002 100);
+  --surface:      oklch(1.000 0 0);
+  --surface-2:    oklch(0.965 0.003 100);
+  --line:         oklch(0.918 0.004 100);
+  --line-strong:  oklch(0.84 0.004 100);
+  --fg:           oklch(0.22 0.005 270);
+  --fg-2:         oklch(0.42 0.006 270);
+  --fg-3:         oklch(0.68 0.005 270);
+  --muted:        oklch(0.55 0.005 270);
+  --accent:       oklch(0.55 0.13 264);
+  --accent-bg:    oklch(0.965 0.018 264);
+  --ok-fg:        oklch(0.50 0.10 155);
+  --ok-bg:        oklch(0.965 0.02 155);
+  --warn-fg:      oklch(0.55 0.13 35);
+  --warn-bg:      oklch(0.97 0.02 35);
+  --info-fg:      oklch(0.50 0.10 240);
+  --info-bg:      oklch(0.965 0.018 240);
+}
+
+:root[data-theme="dark"] {
+  --bg:           oklch(0.165 0.005 270);
+  --surface:      oklch(0.205 0.005 270);
+  --surface-2:    oklch(0.245 0.006 270);
+  --line:         oklch(0.295 0.006 270);
+  --line-strong:  oklch(0.40 0.006 270);
+  --fg:           oklch(0.96 0.003 270);
+  --fg-2:         oklch(0.78 0.004 270);
+  --fg-3:         oklch(0.58 0.005 270);
+  --muted:        oklch(0.62 0.005 270);
+  --accent:       oklch(0.72 0.14 264);
+  --accent-bg:    oklch(0.27 0.04 264);
+  --ok-fg:        oklch(0.75 0.13 155);
+  --ok-bg:        oklch(0.26 0.04 155);
+  --warn-fg:      oklch(0.78 0.14 35);
+  --warn-bg:      oklch(0.28 0.04 35);
+  --info-fg:      oklch(0.75 0.13 240);
+  --info-bg:      oklch(0.26 0.04 240);
+}
+
+:root {
+  --font-sans: "Inter", "Noto Sans Thai", ui-sans-serif, system-ui, -apple-system, "Helvetica Neue", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+
+body {
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--fg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+html[lang="th"] body {
+  font-family: "Noto Sans Thai", "Inter", ui-sans-serif, system-ui, sans-serif;
+}
+
+button { font-family: inherit; }
+input, select, textarea { font-family: inherit; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 5px;
+  border: 2px solid var(--bg);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--line-strong);
+  border: 2px solid var(--bg);
+  background-clip: content-box;
+}
+
+@keyframes ms-toast-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(8px); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+.ms-app-mobile { background: var(--surface-2); }
+
+select::-ms-expand { display: none; }
+select {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%23999' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding-right: 28px !important;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
