@@ -104,19 +104,25 @@ async def toast_get(path: str, restaurant_key: str, params: dict = None, _retry:
 
     async def _run():
         async with _api_semaphore:
+            last_exc = None
             for attempt in range(_retry):
-                token = await get_token()
-                async with httpx.AsyncClient() as client:
-                    r = await client.get(
-                        f"{BASE}{path}",
-                        params=params,
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "Toast-Restaurant-External-ID": guid,
-                            "Accept": "application/json",
-                        },
-                        timeout=30,
-                    )
+                try:
+                    token = await get_token()
+                    async with httpx.AsyncClient() as client:
+                        r = await client.get(
+                            f"{BASE}{path}",
+                            params=params,
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Toast-Restaurant-External-ID": guid,
+                                "Accept": "application/json",
+                            },
+                            timeout=30,
+                        )
+                except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                    last_exc = exc
+                    await asyncio.sleep(2 ** attempt)
+                    continue
 
                 if r.status_code == 401:
                     async with _auth_lock:
@@ -137,6 +143,8 @@ async def toast_get(path: str, restaurant_key: str, params: dict = None, _retry:
                 r.raise_for_status()
                 return r.json()
 
+            if last_exc:
+                raise last_exc
             r.raise_for_status()
             return r.json()
 

@@ -15,7 +15,9 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "revenue_cache.db"
+import os
+_db_dir = os.getenv("DB_DIR")  # set to /data on Railway (persistent volume)
+DB_PATH = Path(_db_dir) / "revenue_cache.db" if _db_dir else Path(__file__).parent / "revenue_cache.db"
 
 
 def _connect():
@@ -67,6 +69,13 @@ def _init_db():
             data_json   TEXT NOT NULL,
             cached_at   TEXT NOT NULL,
             PRIMARY KEY (restaurant, period_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS backfill_log (
+            restaurant   TEXT NOT NULL,
+            run_date     TEXT NOT NULL,   -- YYYY-MM-DD: calendar date this nightly run covered
+            completed_at TEXT NOT NULL,   -- UTC ISO timestamp when it finished
+            PRIMARY KEY (restaurant, run_date)
         );
     """)
     conn.commit()
@@ -197,6 +206,17 @@ def save_year(restaurant: str, year: str, revenue: float, order_count: int, day_
 
 # ── dish analytics ─────────────────────────────────────────────────────────
 
+def get_all_daily_revenue(restaurant: str) -> list[dict]:
+    """Return all cached past-day rows for a restaurant, ordered by date."""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT date, revenue, order_count FROM daily_revenue WHERE restaurant=? ORDER BY date",
+        (restaurant,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def get_dish_analytics(restaurant: str, period_key: str):
     """Return parsed data dict or None if not cached."""
     conn = _connect()
@@ -213,6 +233,30 @@ def save_dish_analytics(restaurant: str, period_key: str, data: dict):
     conn.execute(
         "INSERT OR REPLACE INTO dish_analytics (restaurant, period_key, data_json, cached_at) VALUES (?,?,?,?)",
         (restaurant, period_key, json.dumps(data), datetime.utcnow().isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+
+# ── backfill log ───────────────────────────────────────────────────────────
+
+def get_backfill_log(restaurant: str, run_date: date) -> bool:
+    """Return True if nightly backfill already ran for this date."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT 1 FROM backfill_log WHERE restaurant=? AND run_date=?",
+        (restaurant, run_date.isoformat())
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_backfill_done(restaurant: str, run_date: date):
+    """Record that nightly backfill completed for this date."""
+    conn = _connect()
+    conn.execute(
+        "INSERT OR REPLACE INTO backfill_log (restaurant, run_date, completed_at) VALUES (?,?,?)",
+        (restaurant, run_date.isoformat(), datetime.utcnow().isoformat())
     )
     conn.commit()
     conn.close()

@@ -257,20 +257,6 @@ export const RESTAURANTS = [
     toastGuid: "7f204744-e2d1-4202-861e-9fd7a9274f3a",
     status: "active",
   },
-  {
-    id: "santa_ana",
-    name: "Santa Ana",
-    address: "Santa Ana, CA",
-    toastConnected: false,
-    status: "waiting",
-  },
-  {
-    id: "irvine",
-    name: "Irvine",
-    address: "Irvine, CA",
-    toastConnected: false,
-    status: "waiting",
-  },
 ];
 
 // ─── Vendors ───────────────────────────────────────────────────────────────

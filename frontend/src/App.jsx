@@ -3,8 +3,20 @@ import { tr, REQUESTS, MY_REQUESTS } from './lib/i18n';
 import { Toast, Icon } from './components/ui';
 import {
   SiteMap, OwnerDashboard, OwnerAnalytics, OwnerRequests, OwnerRestaurantDetail,
+  OwnerMenu, OwnerStock, hasRecipes,
   WorkerHome, WorkerRequest, WorkerMyRequests,
+  Login, NoRestaurant,
+  _buildPeriodOptions,
 } from './screens/index';
+import { api } from './lib/api';
+
+function parseJwt(token) {
+  try {
+    return JSON.parse(atob(token.split('.')[1]));
+  } catch {
+    return null;
+  }
+}
 
 function navLinkStyle(active) {
   return {
@@ -18,7 +30,7 @@ function navLinkStyle(active) {
   };
 }
 
-function TopNav({ lang, role, screen, navigate, isWorker, isSitemap }) {
+function TopNav({ lang, role, screen, navigate, isWorker, isSitemap, user, onLogout, recipesExist }) {
   return (
     <header style={{
       height: 56, background: "var(--surface)", borderBottom: "1px solid var(--line)",
@@ -38,12 +50,14 @@ function TopNav({ lang, role, screen, navigate, isWorker, isSitemap }) {
         {!isWorker && !isSitemap && role === "owner" && (
           <nav style={{ display: "flex", gap: 4, marginLeft: 8 }}>
             {[
-              { k: "dashboard", label: "dashboard" },
-              { k: "analytics", label: "analytics" },
-              { k: "requests",  label: "stock_requests" },
+              { k: "dashboard", label: "Dashboard" },
+              { k: "analytics", label: "Analytics" },
+              { k: "requests",  label: "Requests" },
+              { k: "menu",      label: "Menu" },
+              ...(recipesExist ? [{ k: "stock", label: "Stock" }] : []),
             ].map((n) => (
               <button key={n.k} onClick={() => navigate("owner", n.k)} style={navLinkStyle(screen === n.k)}>
-                {tr(lang, n.label)}
+                {n.label}
               </button>
             ))}
           </nav>
@@ -58,6 +72,14 @@ function TopNav({ lang, role, screen, navigate, isWorker, isSitemap }) {
 
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         {!isWorker && <Icon name="bell" size={16} stroke="var(--muted)" />}
+        {user && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span style={{ fontSize: 12, color: "var(--muted)", fontWeight: 500 }}>{user.name}</span>
+            <button onClick={onLogout} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--muted)" }}>
+              Sign out
+            </button>
+          </div>
+        )}
         <div style={{ width: 28, height: 28, borderRadius: 999, background: "var(--surface-2)", border: "1px solid var(--line)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)" }}>
           <Icon name="user" size={14} />
         </div>
@@ -69,10 +91,34 @@ function TopNav({ lang, role, screen, navigate, isWorker, isSitemap }) {
 export default function App() {
   const [lang, setLang] = useState("en");
   const [dark, setDark] = useState(false);
-  const [route, setRoute] = useState({ role: "owner", screen: "dashboard", params: null });
+  const [globalPeriod, setGlobalPeriod] = useState("today");
   const [requests, setRequests] = useState(REQUESTS);
   const [myRequests, setMyRequests] = useState(MY_REQUESTS);
   const [toastMsg, setToastMsg] = useState(null);
+  const [recipesExist, setRecipesExist] = useState(() => hasRecipes());
+
+  // Auth bypassed — always logged in as owner for now
+  const [user, setUser] = useState({ name: "Owner", role: "owner", restaurants: ["orange"], email: "owner@restaurant.com" });
+
+  const initialRole = "owner";
+  const initialScreen = "dashboard";
+  const [route, setRoute] = useState({ role: initialRole, screen: initialScreen, params: null });
+
+  const logout = () => {
+    localStorage.removeItem("auth_token");
+    setUser(null);
+  };
+
+  const handleLogin = (userData) => {
+    setUser(userData);
+    setRoute({ role: userData.role === "worker" ? "worker" : "owner", screen: userData.role === "worker" ? "home" : "dashboard", params: null });
+  };
+
+  useEffect(() => {
+    const handler = () => logout();
+    window.addEventListener("auth:logout", handler);
+    return () => window.removeEventListener("auth:logout", handler);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -92,10 +138,12 @@ export default function App() {
   const renderScreen = () => {
     if (isSitemap) return <SiteMap lang={lang} navigate={navigate} />;
     if (route.role === "owner") {
-      if (route.screen === "dashboard") return <OwnerDashboard lang={lang} navigate={navigate} requests={requests} />;
-      if (route.screen === "analytics") return <OwnerAnalytics lang={lang} navigate={navigate} />;
+      if (route.screen === "dashboard") return <OwnerDashboard lang={lang} navigate={navigate} requests={requests} period={globalPeriod} setPeriod={setGlobalPeriod} />;
+      if (route.screen === "analytics") return <OwnerAnalytics lang={lang} navigate={navigate} unifiedPeriod={globalPeriod} setUnifiedPeriod={setGlobalPeriod} />;
       if (route.screen === "requests")   return <OwnerRequests        lang={lang} navigate={navigate} requests={requests} setRequests={setRequests} toast={toast} />;
       if (route.screen === "restaurant") return <OwnerRestaurantDetail lang={lang} navigate={navigate} requests={requests} setRequests={setRequests} toast={toast} params={route.params} />;
+      if (route.screen === "menu")       return <OwnerMenu lang={lang} navigate={navigate} onRecipesChange={() => setRecipesExist(hasRecipes())} />;
+      if (route.screen === "stock")      return <OwnerStock lang={lang} navigate={navigate} period={globalPeriod} setPeriod={setGlobalPeriod} />;
     }
     if (route.role === "worker") {
       if (route.screen === "home")       return <WorkerHome       lang={lang} navigate={navigate} myRequests={myRequests} />;
@@ -105,9 +153,11 @@ export default function App() {
     return <SiteMap lang={lang} navigate={navigate} />;
   };
 
+  // Auth gates disabled — add back when auth is ready
+
   return (
     <div className={"ms-app" + (isWorker ? " ms-app-mobile" : "")} style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--fg)" }}>
-      <TopNav lang={lang} role={route.role} screen={route.screen} navigate={navigate} isWorker={isWorker} isSitemap={isSitemap} />
+      <TopNav lang={lang} role={route.role} screen={route.screen} navigate={navigate} isWorker={isWorker} isSitemap={isSitemap} user={user} onLogout={logout} recipesExist={recipesExist} />
 
       {isWorker ? (
         <div style={{ background: "var(--surface-2)", minHeight: "calc(100vh - 56px)", padding: "16px 0" }}>
@@ -117,17 +167,64 @@ export default function App() {
         </div>
       ) : renderScreen()}
 
-      {/* Dev toolbar */}
-      <div style={{ position: "fixed", bottom: 16, right: 16, zIndex: 50 }}>
-        <div style={{ background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 14px", display: "flex", gap: 10, alignItems: "center", boxShadow: "0 4px 16px rgba(0,0,0,0.08)" }}>
-          <button onClick={() => setLang(l => l === "en" ? "th" : "en")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--fg)" }}>
-            {lang === "en" ? "ไทย" : "EN"}
-          </button>
-          <button onClick={() => navigate("owner", "dashboard")} style={{ border: "1px solid var(--line)", background: route.role === "owner" ? "var(--fg)" : "var(--surface-2)", color: route.role === "owner" ? "var(--bg)" : "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Owner</button>
-          <button onClick={() => navigate("worker", "home")} style={{ border: "1px solid var(--line)", background: route.role === "worker" ? "var(--fg)" : "var(--surface-2)", color: route.role === "worker" ? "var(--bg)" : "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Worker</button>
-          <button onClick={() => setDark(d => !d)} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, color: "var(--fg)" }}>{dark ? "☀️" : "🌙"}</button>
+      {/* Tweaks toolbar */}
+      {route.role === "owner" && !isSitemap && (() => {
+        const byYear = _buildPeriodOptions();
+        const now = new Date();
+        const thisYear = now.getFullYear();
+        const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        return (
+          <div style={{ position: "fixed", bottom: 16, right: 16, zIndex: 50 }}>
+            <div style={{ background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 14px", display: "flex", gap: 10, alignItems: "center", boxShadow: "0 4px 16px rgba(0,0,0,0.08)", flexWrap: "wrap" }}>
+              <span style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)" }}>Period</span>
+              <select
+                value={globalPeriod}
+                onChange={e => setGlobalPeriod(e.target.value)}
+                style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--fg)" }}
+              >
+                <option value="today">Today</option>
+                <option value="yesterday">Yesterday</option>
+                {Object.keys(byYear).sort((a, b) => b - a).map(yr => (
+                  <optgroup key={yr} label={yr === String(thisYear) ? `${yr} (this year)` : yr}>
+                    {byYear[yr].slice().reverse().map(mo => {
+                      const val = `${yr}-${String(mo).padStart(2, "0")}`;
+                      return <option key={val} value={val}>{MONTH_NAMES[mo - 1]} {yr}</option>;
+                    })}
+                  </optgroup>
+                ))}
+                {Object.keys(byYear).filter(yr => parseInt(yr) < thisYear).length > 0 && (
+                  <optgroup label="Full year">
+                    {Object.keys(byYear).filter(yr => parseInt(yr) < thisYear).sort((a, b) => b - a).map(yr => (
+                      <option key={yr} value={yr}>{yr} (full year)</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <div style={{ width: 1, height: 16, background: "var(--line)" }} />
+              <button onClick={() => setLang(l => l === "en" ? "th" : "en")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--fg)" }}>
+                {lang === "en" ? "ไทย" : "EN"}
+              </button>
+              <button onClick={() => navigate("owner", "dashboard")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Owner</button>
+              <button onClick={() => navigate("worker", "home")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Worker</button>
+              <button onClick={() => setDark(d => !d)} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, color: "var(--fg)" }}>{dark ? "☀️" : "🌙"}</button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Worker / sitemap tweaks */}
+      {(isWorker || isSitemap) && (
+        <div style={{ position: "fixed", bottom: 16, right: 16, zIndex: 50 }}>
+          <div style={{ background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 14px", display: "flex", gap: 10, alignItems: "center", boxShadow: "0 4px 16px rgba(0,0,0,0.08)" }}>
+            <button onClick={() => setLang(l => l === "en" ? "th" : "en")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--fg)" }}>
+              {lang === "en" ? "ไทย" : "EN"}
+            </button>
+            <button onClick={() => navigate("owner", "dashboard")} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Owner</button>
+            <button onClick={() => navigate("worker", "home")} style={{ border: "1px solid var(--line)", background: route.role === "worker" ? "var(--fg)" : "var(--surface-2)", color: route.role === "worker" ? "var(--bg)" : "var(--muted)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600 }}>Worker</button>
+            <button onClick={() => setDark(d => !d)} style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, color: "var(--fg)" }}>{dark ? "☀️" : "🌙"}</button>
+          </div>
         </div>
-      </div>
+      )}
 
       <Toast msg={toastMsg} onDone={() => setToastMsg(null)} />
     </div>
