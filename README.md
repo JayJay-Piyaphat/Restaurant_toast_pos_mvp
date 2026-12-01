@@ -1,160 +1,151 @@
-# Restaurant Analytics & Management — MVP
+# ระบบวิเคราะห์ยอดขายร้านอาหาร (Restaurant Analytics MVP)
 
-A full-stack dashboard that pulls live sales data from the **Toast POS** API for a
-multi-location Thai restaurant (*Tuk Tuk Thai Street Food* — Orange / Santa Ana /
-Irvine, CA) and turns it into revenue tracking, dish-level analytics, and lightweight
-forecasting. Built as a ~2-week MVP.
+แดชบอร์ด full-stack ที่ดึงยอดขายสด ๆ จาก **Toast POS** (ระบบขายหน้าร้าน) ของร้านอาหารไทย
+*Tuk Tuk Thai Street Food* ที่มีหลายสาขาในรัฐแคลิฟอร์เนีย (Orange / Santa Ana / Irvine)
+แล้วแปลงเป็นรายงานยอดขาย วิเคราะห์เมนูขายดี และพยากรณ์ยอดขายล่วงหน้า
 
-> **Status — honest snapshot.** This is a working MVP, not a finished product. The
-> **Toast POS analytics pipeline is fully wired end-to-end** (API → cache → endpoints →
-> UI). The operational modules (recipe/cost validation, stock requests, auth) are
-> **frontend prototypes** running on `localStorage` — the backend for them is designed
-> (see *Roadmap*) but not yet built. Development paused when I moved back to Thailand.
-> I'd rather show exactly what's real than oversell it.
+เป็นโปรเจคที่ทำช่วงสั้น ๆ ประมาณ **2 สัปดาห์**
 
----
-
-## What problem it solves
-
-The owner runs several restaurants and had two recurring pains (see original
-[PRD](#origin--how-the-scope-evolved)):
-
-1. **No fast read on performance** — checking each location meant logging into Toast
-   separately and reading raw reports.
-2. **Cost/stock guesswork** — ingredient usage and restock requests were handled on
-   paper photos and manual re-entry.
-
-The MVP tackles **#1 first and properly**: a single bilingual (EN/TH) dashboard that
-consolidates revenue and dish analytics across locations, with the data layer built to
-be fast and resilient against the Toast API's strict rate limits.
+> **บอกตามตรงว่าทำถึงไหน:** นี่คือ MVP ที่ใช้งานได้จริง แต่ยังไม่เสร็จสมบูรณ์
+> - **ส่วนวิเคราะห์ยอดขาย Toast POS — ต่อครบทั้งระบบจริง** (API -> cache -> endpoint -> หน้าจอ)
+> - **ส่วนจัดการสูตรอาหาร / สต็อก / ล็อกอิน — ยังเป็นต้นแบบ (prototype)** ที่เก็บข้อมูลไว้บน browser (`localStorage`) ยังไม่ได้ต่อ backend
+>
+> หยุดพัฒนาเพราะย้ายกลับไทย — เลยเขียนให้ชัดว่าส่วนไหนของจริง ส่วนไหนยังเป็นต้นแบบ ดีกว่าโม้เกินจริง
 
 ---
 
-## Highlights (the engineering worth looking at)
+## แก้ปัญหาอะไร
 
-**Resilient Toast API client** — `backend/toast_client.py`
-- OAuth2 machine-client auth → JWT (24h), refreshed 60s before expiry
-- `asyncio.Lock` so concurrent callers never trigger a double auth (which causes 429s)
-- **Two-tier concurrency**: `Semaphore(4)` overall + `Semaphore(2)` reserved for slow
-  historical backfills, so a year-long backfill can never starve a "today" request
-- 429 handling that honors `Retry-After` / `X-Toast-RateLimit-Reset`, then exponential
-  backoff; reused `httpx.AsyncClient` connection pool
+เจ้าของร้านมีหลายสาขา และเจอปัญหาซ้ำ ๆ 2 อย่าง:
 
-**Two-layer caching so the API is hit as little as possible**
-- **SQLite** (`cache_db.py`) stores finalized daily revenue + dish analytics
-- **Browser `localStorage`** hydrates past-day dish/insight data instantly on load
-- Past months are immutable → cached forever; current-month days re-fetch only if a
-  nightly finalize was missed
+1. **ดูยอดขายรวมทุกสาขายาก** — ต้องล็อกอิน Toast แยกทีละสาขา แล้วอ่านรายงานดิบ ๆ เสียเวลา
+2. **ต้นทุน/สต็อกเดาเอา** — การเบิกของและคำนวณต้นทุนวัตถุดิบยังใช้ถ่ายรูปกระดาษแล้วมากรอกมือ ผิดพลาดง่าย
 
-**Self-healing warm-cache on startup** — `main.py::_warm_cache`
-- On every boot it walks every day from open-date → yesterday and fills any gap,
-  re-fetching current-month days whose 2 AM finalize job was missed while the backend
-  was offline. No matter how long it was down, it converges to a complete dataset.
-
-**Analytics computed from cache, zero extra API calls** — `/analytics/smart`
-- Tier-1/Tier-2 insights (trends, day-of-week patterns, 7-day forecast, fees/platform
-  breakdown) read entirely from SQLite, cached per day
-
-**Frontend** — React 19 + Vite, bilingual EN/TH, global period selector, per-period
-in-memory + `localStorage` caching to keep the UI instant.
+MVP นี้ **จัดการปัญหาข้อ 1 ก่อน และทำให้ดี** คือมีแดชบอร์ดเดียว (รองรับ 2 ภาษา ไทย/อังกฤษ)
+ที่รวมยอดขายและข้อมูลเมนูของทุกสาขาไว้ที่เดียว โหลดเร็ว และทนทานต่อข้อจำกัดการเรียก API ของ Toast
 
 ---
 
-## Architecture
+## จุดเด่น (ส่วนที่น่าดูเชิงเทคนิค)
+
+**1. ตัวเชื่อม Toast API ที่ทนทาน** — `backend/toast_client.py`
+- ขอ token (JWT อายุ 24 ชม.) อัตโนมัติ และต่ออายุก่อนหมด 60 วินาที
+- ใช้ `asyncio.Lock` กันไม่ให้ขอ token ซ้อนกัน (ซึ่งจะโดน Toast แบน 429)
+- จัดคิวการเรียก 2 ระดับ: งานด่วน (ยอดวันนี้) จะไม่ถูกงานหนัก (ดึงข้อมูลย้อนหลังเป็นปี) แย่งช่องจนค้าง
+- โดนจำกัดอัตรา (429) ก็อ่านค่า `Retry-After` รอให้ถูกเวลา แล้วค่อยลองใหม่แบบถอยเพิ่มขึ้นเรื่อย ๆ
+
+**2. ระบบ cache 2 ชั้น — เรียก API ให้น้อยที่สุด**
+- SQLite เก็บยอดขายรายวัน + ข้อมูลเมนูที่สรุปแล้ว
+- localStorage บน browser โหลดข้อมูลวันเก่าขึ้นมาทันทีตอนเปิดหน้า
+- เดือนที่ผ่านไปแล้ว = ข้อมูลนิ่ง เก็บ cache ไว้ตลอด / เฉพาะวันในเดือนปัจจุบันเท่านั้นที่ดึงใหม่
+
+**3. ระบบ cache ที่ซ่อมตัวเองได้** — `main.py::_warm_cache`
+- ทุกครั้งที่เปิด backend มันจะไล่เช็คทุกวันตั้งแต่วันเปิดร้านถึงเมื่อวาน ว่ามีวันไหนข้อมูลขาดไหม แล้วเติมให้เอง
+- ต่อให้ server ดับไปนานแค่ไหน พอเปิดกลับมาข้อมูลจะครบเสมอ
+
+**4. วิเคราะห์ข้อมูลโดยไม่เรียก API เพิ่มเลย** — `/analytics/smart`
+- สรุปเทรนด์ยอดขาย, รูปแบบรายวัน (วันไหนขายดี), พยากรณ์ยอด 7 วันข้างหน้า, แยกค่าธรรมเนียม/แพลตฟอร์ม
+- อ่านจาก SQLite ล้วน ๆ และ cache ผลไว้วันต่อวัน
+
+**5. หน้าเว็บ (Frontend)** — React 19 + Vite, สองภาษา (ไทย/อังกฤษ), มีตัวเลือกช่วงเวลาแบบรวม และ cache ในหน้าให้ลื่น
+
+---
+
+## โครงสร้างระบบ
 
 ```
 ┌──────────────┐      ┌───────────────────────────┐      ┌──────────────┐
 │  React + Vite│ ───▶ │  FastAPI backend          │ ───▶ │  Toast POS   │
-│  (frontend)  │ ◀─── │  rate-limited async client│ ◀─── │  API         │
+│  (หน้าเว็บ)   │ ◀─── │  ตัวเชื่อม API แบบคุมอัตรา    │ ◀─── │  API         │
 └──────────────┘      │  ┌─────────────────────┐  │      └──────────────┘
-   localStorage       │  │ SQLite revenue cache│  │
-   (day cache)        │  └─────────────────────┘  │
-                      │  warm-cache + nightly job │
+   localStorage       │  │ SQLite เก็บยอดขาย     │  │
+   (cache วันเก่า)     │  └─────────────────────┘  │
+                      │  ซ่อม cache + งานกลางคืน    │
                       └───────────────────────────┘
 ```
 
-| Layer        | Tech                              | Status |
-|--------------|-----------------------------------|--------|
-| Backend      | FastAPI (Python), httpx, APScheduler | ✅ running |
-| Local cache  | SQLite (`revenue_cache.db`)       | ✅ running |
-| Frontend     | React 19 + Vite, react-router     | ✅ running |
-| Browser cache| localStorage (day-level data)     | ✅ running |
-| Auth / DB    | Supabase (owner/worker)           | ⬜ designed, not built |
-| Hosting      | Vercel (fe) + container (be)       | ⬜ Dockerfile ready |
+| ส่วน | เทคโนโลยี | สถานะ |
+|------|-----------|--------|
+| Backend | FastAPI (Python), httpx, APScheduler | ใช้งานได้ |
+| Cache ในเครื่อง | SQLite (`revenue_cache.db`) | ใช้งานได้ |
+| Frontend | React 19 + Vite, react-router | ใช้งานได้ |
+| Cache บน browser | localStorage (ข้อมูลรายวัน) | ใช้งานได้ |
+| ล็อกอิน / ฐานข้อมูล | Supabase (เจ้าของ/พนักงาน) | ออกแบบไว้ ยังไม่ทำ |
+| Deploy | Vercel (เว็บ) + container (backend) | เตรียม Dockerfile แล้ว |
 
 ---
 
-## Project structure
+## โครงสร้างโปรเจค
 
 ```
 mvp/
 ├── backend/
-│   ├── main.py            FastAPI app, CORS, warm-cache + nightly backfill
-│   ├── toast_client.py    Toast auth, rate limiting, connection pool
-│   ├── cache_db.py        SQLite cache layer
+│   ├── main.py            FastAPI app, CORS, ซ่อม cache + งานดึงข้อมูลกลางคืน
+│   ├── toast_client.py    ขอ token, คุมอัตราการเรียก, จัดการการเชื่อมต่อ
+│   ├── cache_db.py        ชั้น cache ด้วย SQLite
 │   ├── routers/
-│   │   ├── toast.py       Toast proxy + all revenue/analytics endpoints
-│   │   └── prices.py      USDA produce prices (cost-estimate helper)
+│   │   ├── toast.py       endpoint ยอดขาย + วิเคราะห์ทั้งหมด
+│   │   └── prices.py      ราคาผัก/วัตถุดิบ (USDA) ช่วยประเมินต้นทุน
 │   ├── Dockerfile
 │   └── requirements.txt
 └── frontend/
     └── src/
-        ├── App.jsx        routing, top nav, global period toolbar
-        ├── lib/api.js     backend client     lib/i18n.js  EN/TH strings
+        ├── App.jsx        เส้นทางหน้า, เมนูบน, แถบเลือกช่วงเวลา
+        ├── lib/api.js     ตัวเรียก backend   lib/i18n.js  ข้อความ ไทย/อังกฤษ
         ├── components/    ui.jsx (Card, Stat, Btn, …)
-        └── screens/       index.jsx (all screens)
+        └── screens/       index.jsx (ทุกหน้าจอ)
 ```
 
-## Key endpoints
+## Endpoint หลัก
 
-| Endpoint | Purpose |
+| Endpoint | ทำอะไร |
 |---|---|
-| `GET /toast/revenue/today` | live revenue for the current day |
-| `GET /toast/revenue?start=&end=` | revenue for any date range (cached) |
-| `GET /toast/analytics/top-dishes` | best sellers by period / service |
-| `GET /toast/analytics/order-insights` | order-level stats (AOV, items/order…) |
-| `GET /toast/analytics/revenue-by-period` | hour/day-part breakdown |
-| `GET /toast/analytics/smart` | trends, DOW patterns, 7-day forecast (cache-only) |
+| `GET /toast/revenue/today` | ยอดขายสดของวันนี้ |
+| `GET /toast/revenue?start=&end=` | ยอดขายช่วงวันที่ใดก็ได้ (มี cache) |
+| `GET /toast/analytics/top-dishes` | เมนูขายดี แยกตามช่วง/ประเภทบริการ |
+| `GET /toast/analytics/order-insights` | สถิติระดับออเดอร์ (ยอดเฉลี่ย/บิล, จำนวนรายการ/บิล) |
+| `GET /toast/analytics/revenue-by-period` | แยกยอดตามช่วงเวลา/ช่วงวัน |
+| `GET /toast/analytics/smart` | เทรนด์, รูปแบบรายวัน, พยากรณ์ 7 วัน (ไม่เรียก API เพิ่ม) |
 
 ---
 
-## Running locally
+## วิธีรันในเครื่อง
 
 ```bash
 # Backend
 cd backend
 python -m venv venv && venv/bin/pip install -r requirements.txt
-cp .env.example .env        # add TOAST_CLIENT_ID / TOAST_CLIENT_SECRET
+cp .env.example .env        # ใส่ TOAST_CLIENT_ID / TOAST_CLIENT_SECRET
 venv/bin/uvicorn main:app --port 8000
 
 # Frontend
 cd frontend
 npm install
-npm run dev                 # expects VITE_API_URL=http://localhost:8000
+npm run dev                 # ต้องตั้ง VITE_API_URL=http://localhost:8000
 ```
 
 ---
 
-## Origin — how the scope evolved
+## ที่มา — ขอบเขตงานเปลี่ยนไปอย่างไร
 
-The project started as a **cost-validation / stock-request** tool: define recipes,
-log daily sales, compare expected vs. actual ingredient cost, and digitize paper
-restock requests. During the first week it became clear the highest-leverage piece was
-getting **reliable live sales data out of Toast** — everything downstream (cost
-comparison, forecasting) depends on it. So the Toast integration and its caching/rate-
-limit layer became the real, fully-built core, while the recipe/stock UIs remain
-clickable prototypes on top of it.
+ตอนแรกตั้งใจทำเป็นเครื่องมือ **ตรวจต้นทุน / เบิกสต็อก** คือกำหนดสูตรอาหาร บันทึกยอดขายรายวัน
+เทียบต้นทุนวัตถุดิบที่ควรใช้กับที่ใช้จริง และแปลงใบเบิกของจากกระดาษเป็นดิจิทัล
 
-## Roadmap (what I'd build next)
+แต่พอทำไปสัปดาห์แรกก็เห็นว่า **หัวใจอยู่ที่การดึงยอดขายจริงจาก Toast ให้เสถียรก่อน** เพราะทุกอย่าง
+ที่ตามมา (เทียบต้นทุน, พยากรณ์) ต้องใช้ข้อมูลนี้เป็นฐาน จึงโฟกัสทำส่วน Toast + ระบบ cache/คุมอัตรา
+ให้เสร็จจริงก่อน ส่วนหน้าสูตรอาหาร/สต็อกเลยยังเป็นต้นแบบที่คลิกดูได้ แต่ยังไม่ต่อ backend
 
-- Supabase Postgres + Auth to replace the `localStorage` auth/recipe/stock prototypes
-  with real owner/worker accounts and persistence
-- Backend routers for recipes, cost comparison, and stock-request approval
-- Connect the remaining two locations (GUIDs pending from owner)
-- Deploy: Vercel (frontend) + containerized backend (Dockerfile included)
+นี่คือการเลือกทำส่วนที่คุ้มค่าที่สุดก่อน ไม่ใช่ทำไม่เสร็จ
 
-## Skills demonstrated
+## ถ้าทำต่อ (Roadmap)
 
-Async Python / FastAPI · third-party API integration under strict rate limits ·
-caching strategy (SQLite + browser) · resilient background jobs / self-healing data ·
-React 19 SPA · i18n · pragmatic MVP scoping and honest trade-offs.
+- ใส่ Supabase (ฐานข้อมูล + ล็อกอิน) แทนการเก็บข้อมูลบน `localStorage` ให้มีบัญชีเจ้าของ/พนักงานจริง
+- ทำ backend ให้ส่วนสูตรอาหาร, เทียบต้นทุน, และอนุมัติใบเบิกสต็อก
+- เชื่อม Toast อีก 2 สาขาที่เหลือ (รอ GUID จากเจ้าของร้าน)
+- Deploy ขึ้น Vercel (เว็บ) + backend แบบ container (มี Dockerfile ให้แล้ว)
+
+## ทักษะที่ได้โชว์ในโปรเจคนี้
+
+Python แบบ async / FastAPI, เชื่อม API ภายนอกภายใต้ข้อจำกัดการเรียกที่เข้มงวด,
+วางกลยุทธ์ cache (SQLite + browser), งานเบื้องหลังที่ซ่อมตัวเองได้,
+React 19, รองรับหลายภาษา (i18n), การวางขอบเขต MVP ให้คุ้มค่าและตัดสินใจอย่างตรงไปตรงมา
