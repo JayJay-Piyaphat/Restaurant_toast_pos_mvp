@@ -5,7 +5,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, date
 from zoneinfo import ZoneInfo
 import asyncio
+import logging
 import os
+
+logger = logging.getLogger("mise")
 
 load_dotenv()
 
@@ -24,8 +27,8 @@ async def _fetch_day_safe(rest_key: str, d: date, force: bool = False):
     _backfill_in_progress.add(key)
     try:
         await _get_past_day(rest_key, d, force=force)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error("fetch_day_safe failed for %s %s: %s", rest_key, d, e)
     finally:
         _backfill_in_progress.discard(key)
 
@@ -74,14 +77,20 @@ async def _warm_cache():
                 elif d >= current_month_start:
                     # Current-month day: check if nightly job ran for it
                     nightly_done = await asyncio.to_thread(cache_db.get_backfill_log, rest_key, d)
-                    if not nightly_done:
-                        # Nightly job was missed (backend was offline at 2 AM)
+                    needs_refetch = not nightly_done
+                    if not needs_refetch and cached.get("revenue", 0) == 0 and cached.get("order_count", 0) == 0:
+                        # Zero-revenue entry — could be a genuine closed day or a stale
+                        # pre-populated row (fetched while the date was still in the future).
+                        # Re-fetch to confirm; genuinely closed days will write 0 again safely.
+                        needs_refetch = True
+                    if needs_refetch:
+                        # Nightly job was missed or row may be stale — re-fetch
                         await _fetch_day_safe(rest_key, d, force=True)
                         await asyncio.to_thread(cache_db.mark_backfill_done, rest_key, d)
                         await asyncio.sleep(0.3)
                 # Past-month days: already cached and final — skip
-            except Exception:
-                pass
+            except Exception as e:
+                logger.error("warm_cache error for %s %s: %s", rest_key, d, e)
             d += timedelta(days=1)
 
 
@@ -134,8 +143,8 @@ async def lifespan(app: FastAPI):
     nightly_task.cancel()
     try:
         await asyncio.gather(warm_task, nightly_task, return_exceptions=True)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error("lifespan shutdown error: %s", e)
 
 
 app = FastAPI(title="Mise API", version="0.1.0", lifespan=lifespan)

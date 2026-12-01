@@ -41,6 +41,39 @@ def _today(restaurant_key: str) -> date:
     return datetime.now(tz).date()
 
 
+async def _get_bulk_orders(restaurant_key: str, day: date, use_cache: bool = True) -> list[dict]:
+    """
+    Fetch all orders for a past day using /orders/v2/ordersBulk.
+    1 API call instead of 24 hourly range calls + N per-GUID calls.
+    Results are cached permanently in SQLite for past days.
+    """
+    if use_cache:
+        cached = await asyncio.to_thread(cache_db.get_cached_orders, restaurant_key, day)
+        if cached is not None:
+            return cached
+
+    biz_str = day.strftime("%Y%m%d")
+    orders = await _toast_get_slow("/orders/v2/ordersBulk", restaurant_key, params={"businessDate": biz_str})
+    if not isinstance(orders, list):
+        orders = []
+
+    await asyncio.to_thread(cache_db.save_cached_orders, restaurant_key, day, orders)
+    return orders
+
+
+def _revenue_from_orders(orders: list[dict]) -> tuple[float, int]:
+    """Compute (revenue, order_count) from a list of full order objects."""
+    total = 0.0
+    count = 0
+    for order in orders:
+        if order and isinstance(order, dict) and not order.get("voided") and not order.get("deleted"):
+            for check in order.get("checks", []):
+                if not check.get("voided"):
+                    total += check.get("totalAmount", 0) or 0
+            count += 1
+    return round(total, 2), count
+
+
 async def _fetch_hours(restaurant_key: str, day: date, from_hour: int, to_hour: int, priority: str = "fast") -> tuple[float, int]:
     """Fetch a slice of hours for one day. Returns (revenue, order_count)."""
     tz = ZoneInfo(RESTAURANTS[restaurant_key].get("timezone", "UTC"))
@@ -62,12 +95,15 @@ async def _fetch_hours(restaurant_key: str, day: date, from_hour: int, to_hour: 
     orders = await asyncio.gather(*[fetch_order(g) for g in order_guids])
 
     total = 0.0
+    counted = 0
     for order in orders:
-        if order and isinstance(order, dict):
+        if order and isinstance(order, dict) and not order.get("voided"):
             for check in order.get("checks", []):
-                total += check.get("totalAmount", 0) or 0
+                if not check.get("voided"):
+                    total += check.get("totalAmount", 0) or 0
+            counted += 1
 
-    return round(total, 2), len(order_guids)
+    return round(total, 2), counted
 
 
 async def _get_today(restaurant_key: str) -> dict:
@@ -90,25 +126,46 @@ async def _get_today(restaurant_key: str) -> dict:
 
     state = await asyncio.to_thread(cache_db.get_today_state, restaurant_key, today)
 
+    # Fetch all of today's orders in 1 call, split by hour
+    biz_str = today.strftime("%Y%m%d")
+    all_orders_today = await toast_get("/orders/v2/ordersBulk", restaurant_key, params={"businessDate": biz_str})
+    all_orders_today = all_orders_today if isinstance(all_orders_today, list) else []
+
+    def _orders_in_hour_range(orders, h_from, h_to):
+        # Filter by both date AND hour — Toast may return prior-day orders under today's
+        # businessDate when the restaurant hasn't run End-of-Day yet.
+        result = []
+        for o in orders:
+            iso = o.get("paidDate") or o.get("openedDate")
+            if iso:
+                try:
+                    local_dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(tz)
+                    if local_dt.date() == today and h_from <= local_dt.hour <= h_to:
+                        result.append(o)
+                except Exception:
+                    result.append(o)
+            # Orders without any timestamp: skip (can't verify date)
+        return result
+
     if state is None:
-        # First fetch today — fetch all completed hours + current hour
         comp_rev, comp_orders = (0.0, 0)
         if last_completed_hour >= 0:
-            comp_rev, comp_orders = await _fetch_hours(restaurant_key, today, 0, last_completed_hour)
+            completed_orders = _orders_in_hour_range(all_orders_today, 0, last_completed_hour)
+            comp_rev, comp_orders = _revenue_from_orders(completed_orders)
     else:
         cached_last = state["last_completed_hour"]
         if cached_last < last_completed_hour:
-            # New completed hours since last call — fetch just those
-            new_rev, new_ord = await _fetch_hours(restaurant_key, today, cached_last + 1, last_completed_hour)
+            new_orders = _orders_in_hour_range(all_orders_today, cached_last + 1, last_completed_hour)
+            new_rev, new_ord = _revenue_from_orders(new_orders)
             comp_rev    = round(state["completed_revenue"] + new_rev, 2)
             comp_orders = state["completed_orders"] + new_ord
         else:
-            # Completed hours already cached — reuse
             comp_rev    = state["completed_revenue"]
             comp_orders = state["completed_orders"]
 
-    # Always re-fetch the current (partial) hour
-    cur_rev, cur_orders = await _fetch_hours(restaurant_key, today, current_hour, current_hour)
+    # Current hour from the same bulk result
+    cur_orders_list = _orders_in_hour_range(all_orders_today, current_hour, current_hour)
+    cur_rev, cur_orders = _revenue_from_orders(cur_orders_list)
 
     await asyncio.to_thread(
         cache_db.save_today_state,
@@ -131,6 +188,11 @@ async def _get_past_day(restaurant_key: str, day: date, force: bool = False) -> 
     If the backfill task is already fetching this day, wait for it to finish
     then read from cache — avoids double-fetching the same day.
     """
+    today = _today(restaurant_key)
+    if day >= today:
+        # Never store future/today dates as a completed past day
+        return {"date": day.isoformat(), "revenue": 0.0, "order_count": 0}
+
     key = (restaurant_key, day.isoformat())
 
     # Import the shared in-progress set from main (may not exist in tests)
@@ -154,7 +216,9 @@ async def _get_past_day(restaurant_key: str, day: date, force: bool = False) -> 
             if key not in _backfill_in_progress:
                 break
 
-    revenue, order_count = await _fetch_hours(restaurant_key, day, 0, 23, priority="slow")
+    # Use ordersBulk (1 call) instead of 24 hourly ranges + N per-GUID calls
+    orders = await _get_bulk_orders(restaurant_key, day)
+    revenue, order_count = _revenue_from_orders(orders)
     await asyncio.to_thread(cache_db.save_past_day, restaurant_key, day, revenue, order_count)
     return {"date": day.isoformat(), "revenue": revenue, "order_count": order_count}
 
@@ -337,29 +401,10 @@ async def recent_transactions(
     tz = ZoneInfo(RESTAURANTS[restaurant].get("timezone", "UTC"))
     today = datetime.now(tz).date()
 
-    # Collect all order GUIDs for today, newest hours first
-    async def fetch_hour(hour):
-        start, end = _iso_range(today, hour, tz)
-        chunk = await toast_get("/orders/v2/orders", restaurant, params={"startDate": start, "endDate": end})
-        return chunk if isinstance(chunk, list) else []
-
-    # Fetch hours newest-first, stop once we have enough GUIDs
-    all_guids = []
-    for hour in range(23, -1, -1):
-        chunk = await fetch_hour(hour)
-        all_guids = chunk + all_guids  # prepend so order is ascending
-        if len(all_guids) >= limit * 3:  # grab extra in case some are voided
-            break
-
-    # Fetch full order details for the last `limit` GUIDs (newest)
-    recent_guids = all_guids[-(limit * 2):]  # take last ones (most recent)
-
-    async def fetch_order(guid):
-        if not isinstance(guid, str):
-            return guid
-        return await toast_get(f"/orders/v2/orders/{guid}", restaurant)
-
-    orders = await asyncio.gather(*[fetch_order(g) for g in recent_guids])
+    # Use ordersBulk for today — 1 call instead of 24 hourly ranges + N per-GUID calls
+    biz_str = today.strftime("%Y%m%d")
+    all_orders = await toast_get("/orders/v2/ordersBulk", restaurant, params={"businessDate": biz_str})
+    orders = all_orders if isinstance(all_orders, list) else []
 
     # Parse into clean transaction objects, skip voided
     transactions = []
@@ -439,32 +484,27 @@ SERVICE_PERIODS = {
 
 
 async def _fetch_orders_for_range(restaurant_key: str, start_date: date, end_date: date) -> list[dict]:
-    """Fetch all full order objects for a date range. No caching — callers handle that."""
-    tz = ZoneInfo(RESTAURANTS[restaurant_key].get("timezone", "UTC"))
-
-    async def fetch_hour(day: date, hour: int):
-        start, end = _iso_range(day, hour, tz)
-        chunk = await _toast_get_slow("/orders/v2/orders", restaurant_key, params={"startDate": start, "endDate": end})
-        return chunk if isinstance(chunk, list) else []
-
-    # Build all (day, hour) pairs
+    """
+    Fetch all full order objects for a date range.
+    Uses ordersBulk (1 call per day) instead of 24 hourly ranges + N per-GUID calls per day.
+    Past-day orders are cached in SQLite and never re-fetched.
+    """
+    today = _today(restaurant_key)
     days = []
     d = start_date
     while d <= end_date:
         days.append(d)
         d += timedelta(days=1)
 
-    hour_tasks = [fetch_hour(day, hour) for day in days for hour in range(24)]
-    hour_results = await asyncio.gather(*hour_tasks)
-    order_guids = [g for chunk in hour_results for g in chunk]
-
-    async def fetch_order(guid):
-        if not isinstance(guid, str):
-            return guid
-        return await _toast_get_slow(f"/orders/v2/orders/{guid}", restaurant_key)
-
-    orders = await asyncio.gather(*[fetch_order(g) for g in order_guids])
-    return [o for o in orders if o and isinstance(o, dict)]
+    all_orders: list[dict] = []
+    # Fetch each day — past days use cache, concurrent but limited by semaphore
+    day_results = await asyncio.gather(*[
+        _get_bulk_orders(restaurant_key, day, use_cache=(day < today))
+        for day in days
+    ])
+    for orders in day_results:
+        all_orders.extend(orders)
+    return [o for o in all_orders if o and isinstance(o, dict)]
 
 
 def _hour_label(h: int) -> str:
@@ -645,7 +685,8 @@ async def _get_day_dishes(restaurant_key: str, day: date) -> dict:
         return cached
 
     tz = ZoneInfo(RESTAURANTS[restaurant_key].get("timezone", "UTC"))
-    orders = await _fetch_orders_for_range(restaurant_key, day, day)
+    # Use cached bulk orders if available — avoids re-fetching from Toast
+    orders = await _get_bulk_orders(restaurant_key, day)
     top10, by_svc, period_stats_raw = _aggregate_dishes(orders, tz)
     result = {"top_dishes": top10, "by_service": by_svc, "period_stats": period_stats_raw}
     await asyncio.to_thread(cache_db.save_dish_analytics, restaurant_key, day_key, result)
@@ -697,18 +738,25 @@ async def _get_today_dishes(restaurant_key: str) -> tuple[list[dict], dict]:
         new_stats_raw: dict = {}
 
         if from_hour <= last_completed_hour:
-            async def fetch_hour_c(hour: int):
-                start, end = _iso_range(today, hour, tz)
-                chunk = await toast_get("/orders/v2/orders", restaurant_key, params={"startDate": start, "endDate": end})
-                return chunk if isinstance(chunk, list) else []
-
-            hour_results = await asyncio.gather(*[fetch_hour_c(h) for h in range(from_hour, last_completed_hour + 1)])
-            guids = [g for chunk in hour_results for g in chunk]
-
-            async def fetch_ord_c(guid):
-                return await toast_get(f"/orders/v2/orders/{guid}", restaurant_key) if isinstance(guid, str) else guid
-
-            orders = [o for o in await asyncio.gather(*[fetch_ord_c(g) for g in guids]) if o and isinstance(o, dict)]
+            # Use ordersBulk for today (1 call) then filter to completed hours
+            biz_str = today.strftime("%Y%m%d")
+            all_today = await toast_get("/orders/v2/ordersBulk", restaurant_key, params={"businessDate": biz_str})
+            all_today = all_today if isinstance(all_today, list) else []
+            # Filter to orders whose local hour falls within [from_hour, last_completed_hour]
+            orders = []
+            for o in all_today:
+                if not o or not isinstance(o, dict):
+                    continue
+                iso = o.get("paidDate") or o.get("openedDate")
+                if iso:
+                    try:
+                        h = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(tz).hour
+                        if from_hour <= h <= last_completed_hour:
+                            orders.append(o)
+                    except Exception:
+                        orders.append(o)  # include if can't parse hour
+                else:
+                    orders.append(o)
             top10, new_by_svc, new_stats_raw = _aggregate_dishes(orders, tz)
             new_dishes = {d["name"]: {"qty": d["qty"], "revenue": d["revenue"]} for d in top10}
 
@@ -730,18 +778,22 @@ async def _get_today_dishes(restaurant_key: str) -> tuple[list[dict], dict]:
                  "by_service": completed_by_svc, "period_stats": completed_stats_raw}
             )
 
-    # Always re-fetch the current (partial) hour fresh
-    async def fetch_hour_cur(hour: int):
-        start, end = _iso_range(today, hour, tz)
-        chunk = await toast_get("/orders/v2/orders", restaurant_key, params={"startDate": start, "endDate": end})
-        return chunk if isinstance(chunk, list) else []
-
-    cur_guids = await fetch_hour_cur(current_hour)
-
-    async def fetch_ord_cur(guid):
-        return await toast_get(f"/orders/v2/orders/{guid}", restaurant_key) if isinstance(guid, str) else guid
-
-    cur_orders = [o for o in await asyncio.gather(*[fetch_ord_cur(g) for g in cur_guids]) if o and isinstance(o, dict)]
+    # Always re-fetch current hour fresh via ordersBulk filtered to current_hour
+    biz_str = today.strftime("%Y%m%d")
+    all_today_cur = await toast_get("/orders/v2/ordersBulk", restaurant_key, params={"businessDate": biz_str})
+    all_today_cur = all_today_cur if isinstance(all_today_cur, list) else []
+    cur_orders = []
+    for o in all_today_cur:
+        if not o or not isinstance(o, dict):
+            continue
+        iso = o.get("paidDate") or o.get("openedDate")
+        if iso:
+            try:
+                h = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(tz).hour
+                if h == current_hour:
+                    cur_orders.append(o)
+            except Exception:
+                pass
     cur_top10, cur_by_svc, cur_stats_raw = _aggregate_dishes(cur_orders, tz)
     cur_dishes = {d["name"]: {"qty": d["qty"], "revenue": d["revenue"]} for d in cur_top10}
 
@@ -1601,30 +1653,58 @@ def _detect_platform(order: dict) -> str:
     return src or "In Store"
 
 
-def _process_orders_deep(orders: list) -> dict:
-    """
-    Aggregate ordersBulk data into 5 analytics sections.
-    TESTING FOR NOW — called by /analytics/orders-deep endpoint.
-    """
+_COMMISSION_RATE = {
+    "DoorDash": 0.27,
+    "Uber Eats": 0.27,
+    "Grubhub": 0.25,
+    "Postmates": 0.25,
+}
+
+
+def _process_orders_deep(orders: list, restaurant_key: str = "orange") -> dict:
+    """Aggregate ordersBulk data into platform, discount, modifier, item, tax, and peak-hour analytics."""
+    tz = ZoneInfo(RESTAURANTS.get(restaurant_key, {}).get("timezone", "America/Los_Angeles"))
+
     platform_buckets: dict[str, dict] = {}
     discount_buckets: dict[str, dict] = {}
     modifier_counts: dict[str, int] = {}
-    # TESTING FOR NOW — dishes_by_modifier: modifier -> {dish -> count}
     dishes_by_modifier: dict[str, dict[str, int]] = {}
     items_by_platform: dict[str, dict[str, int]] = {}
+    hourly_by_platform: dict[str, dict[int, dict]] = {}
     tax_by_jurisdiction: dict[str, float] = {}
     tax_total = 0.0
     revenue_total = 0.0
 
     for order in orders:
-        if order.get("voided") or order.get("deleted"):
-            continue
         platform = _detect_platform(order)
+        is_voided = bool(order.get("voided") or order.get("deleted"))
 
         if platform not in platform_buckets:
-            platform_buckets[platform] = {"orders": 0, "revenue": 0.0, "tips": 0.0}
+            platform_buckets[platform] = {"orders": 0, "revenue": 0.0, "tips": 0.0, "void_count": 0, "total_orders": 0}
         if platform not in items_by_platform:
             items_by_platform[platform] = {}
+        if platform not in hourly_by_platform:
+            hourly_by_platform[platform] = {}
+
+        platform_buckets[platform]["total_orders"] += 1
+        if is_voided:
+            platform_buckets[platform]["void_count"] += 1
+            continue
+
+        # Extract local hour using same pattern as rest of codebase
+        order_hour = None
+        iso = order.get("paidDate") or order.get("openedDate")
+        if iso:
+            try:
+                dt_utc = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+                order_hour = dt_utc.astimezone(tz).hour
+            except Exception:
+                pass
+
+        if order_hour is not None:
+            if order_hour not in hourly_by_platform[platform]:
+                hourly_by_platform[platform][order_hour] = {"orders": 0, "revenue": 0.0}
+            hourly_by_platform[platform][order_hour]["orders"] += 1
 
         for check in order.get("checks", []):
             if check.get("voided"):
@@ -1633,6 +1713,11 @@ def _process_orders_deep(orders: list) -> dict:
             platform_buckets[platform]["revenue"] = round(platform_buckets[platform]["revenue"] + amt, 2)
             revenue_total += amt
             platform_buckets[platform]["orders"] += 1
+
+            if order_hour is not None:
+                hourly_by_platform[platform][order_hour]["revenue"] = round(
+                    hourly_by_platform[platform][order_hour]["revenue"] + amt, 2
+                )
 
             for pmt in check.get("payments", []):
                 tip = pmt.get("tipAmount") or 0
@@ -1653,7 +1738,6 @@ def _process_orders_deep(orders: list) -> dict:
                     continue
                 item_name = sel.get("displayName") or "Unknown"
                 qty = int(sel.get("quantity") or 1)
-
                 items_by_platform[platform][item_name] = items_by_platform[platform].get(item_name, 0) + qty
 
                 for mod in sel.get("modifiers", []):
@@ -1661,8 +1745,6 @@ def _process_orders_deep(orders: list) -> dict:
                         continue
                     mod_name = mod.get("displayName") or "Unknown"
                     modifier_counts[mod_name] = modifier_counts.get(mod_name, 0) + 1
-                    # Track which dish this modifier was applied to
-                    # TESTING FOR NOW — dishes_by_modifier drill-down
                     if mod_name not in dishes_by_modifier:
                         dishes_by_modifier[mod_name] = {}
                     dishes_by_modifier[mod_name][item_name] = dishes_by_modifier[mod_name].get(item_name, 0) + 1
@@ -1674,20 +1756,27 @@ def _process_orders_deep(orders: list) -> dict:
                     tax_total += tax_amt
 
     platform_list = sorted(
-        [{"platform": k, **v, "revenue_pct": round(v["revenue"] / revenue_total * 100, 1) if revenue_total else 0}
-         for k, v in platform_buckets.items()],
+        [{
+            "platform": k,
+            "orders": v["orders"],
+            "revenue": v["revenue"],
+            "tips": v["tips"],
+            "revenue_pct": round(v["revenue"] / revenue_total * 100, 1) if revenue_total else 0,
+            "avg_ticket": round(v["revenue"] / v["orders"], 2) if v["orders"] else 0,
+            "void_count": v["void_count"],
+            "void_rate": round(v["void_count"] / v["total_orders"] * 100, 1) if v["total_orders"] else 0,
+            "commission_est": round(v["revenue"] * _COMMISSION_RATE.get(k, 0), 2),
+        } for k, v in platform_buckets.items()],
         key=lambda x: x["revenue"], reverse=True
     )
 
-    # TESTING FOR NOW — include top dishes per modifier, sorted by count
     top_modifiers = sorted(
         [{
-            "name": k,
-            "count": v,
+            "name": k, "count": v,
             "dishes": sorted(
                 [{"name": dn, "count": dc} for dn, dc in dishes_by_modifier.get(k, {}).items()],
                 key=lambda x: x["count"], reverse=True
-            )[:8],  # top 8 dishes per modifier
+            )[:8],
         } for k, v in modifier_counts.items()],
         key=lambda x: x["count"], reverse=True
     )[:20]
@@ -1698,11 +1787,20 @@ def _process_orders_deep(orders: list) -> dict:
     )
 
     items_per_platform = {
-        p: sorted(
-            [{"name": item, "qty": qty} for item, qty in items.items()],
-            key=lambda x: x["qty"], reverse=True
-        )[:10]
+        p: sorted([{"name": item, "qty": qty} for item, qty in items.items()], key=lambda x: x["qty"], reverse=True)[:10]
         for p, items in items_by_platform.items()
+    }
+
+    def _fmt_hour(h):
+        return f"{'12' if h % 12 == 0 else h % 12}{'am' if h < 12 else 'pm'}"
+
+    peak_hours = {
+        p: sorted(
+            [{"hour": h, "label": _fmt_hour(h), "orders": v["orders"], "revenue": round(v["revenue"], 2)}
+             for h, v in hours.items()],
+            key=lambda x: x["hour"]
+        )
+        for p, hours in hourly_by_platform.items()
     }
 
     return {
@@ -1710,12 +1808,14 @@ def _process_orders_deep(orders: list) -> dict:
         "discounts": {"items": discount_list, "total": round(sum(d["total"] for d in discount_list), 2)},
         "top_modifiers": top_modifiers,
         "items_by_platform": items_per_platform,
+        "peak_hours": peak_hours,
         "tax": {
             "by_jurisdiction": [{"name": k, "amount": v} for k, v in sorted(tax_by_jurisdiction.items(), key=lambda x: x[1], reverse=True)],
             "total": round(tax_total, 2),
         },
         "revenue_total": round(revenue_total, 2),
         "order_count": sum(b["orders"] for b in platform_buckets.values()),
+        "total_commission_est": round(sum(p["commission_est"] for p in platform_list), 2),
     }
 
 
@@ -1815,8 +1915,8 @@ async def get_orders_deep(
 
         if not all_months:
             return {"period": year, "platform_breakdown": [], "discounts": {"items": [], "total": 0},
-                    "top_modifiers": [], "items_by_platform": {}, "tax": {"by_jurisdiction": [], "total": 0},
-                    "revenue_total": 0, "order_count": 0}
+                    "top_modifiers": [], "items_by_platform": {}, "peak_hours": {}, "tax": {"by_jurisdiction": [], "total": 0},
+                    "revenue_total": 0, "order_count": 0, "total_commission_est": 0}
 
         # Merge all monthly results by re-aggregating their raw data via per-day cache
         # Simpler: merge the processed results numerically
@@ -1837,17 +1937,18 @@ async def get_orders_deep(
     if not isinstance(orders, list):
         raise HTTPException(502, "Unexpected response from Toast ordersBulk")
 
-    result = _process_orders_deep(orders)
+    result = _process_orders_deep(orders, restaurant_key=restaurant)
     result["period"] = target.isoformat()
     return result
 
 
 def _merge_deep_results(results: list[dict]) -> dict:
-    """Merge a list of _process_orders_deep outputs into one aggregate. TESTING FOR NOW."""
+    """Merge a list of _process_orders_deep outputs into one aggregate."""
     platform_map: dict[str, dict] = {}
     discount_map: dict[str, dict] = {}
-    modifier_map: dict[str, dict] = {}  # name -> {count, dishes: {dish: count}}
+    modifier_map: dict[str, dict] = {}
     items_platform: dict[str, dict[str, int]] = {}
+    peak_map: dict[str, dict[int, dict]] = {}
     tax_map: dict[str, float] = {}
     tax_total = 0.0
     revenue_total = 0.0
@@ -1860,10 +1961,12 @@ def _merge_deep_results(results: list[dict]) -> dict:
         for p in r.get("platform_breakdown", []):
             nm = p["platform"]
             if nm not in platform_map:
-                platform_map[nm] = {"orders": 0, "revenue": 0.0, "tips": 0.0}
+                platform_map[nm] = {"orders": 0, "revenue": 0.0, "tips": 0.0, "void_count": 0, "commission_est": 0.0}
             platform_map[nm]["orders"] += p["orders"]
             platform_map[nm]["revenue"] = round(platform_map[nm]["revenue"] + p["revenue"], 2)
             platform_map[nm]["tips"] = round(platform_map[nm]["tips"] + p["tips"], 2)
+            platform_map[nm]["void_count"] += p.get("void_count", 0)
+            platform_map[nm]["commission_est"] = round(platform_map[nm]["commission_est"] + p.get("commission_est", 0), 2)
 
         for d in r.get("discounts", {}).get("items", []):
             nm = d["name"]
@@ -1886,13 +1989,35 @@ def _merge_deep_results(results: list[dict]) -> dict:
             for item in items:
                 items_platform[platform][item["name"]] = items_platform[platform].get(item["name"], 0) + item["qty"]
 
+        for platform, hours in r.get("peak_hours", {}).items():
+            if platform not in peak_map:
+                peak_map[platform] = {}
+            for h in hours:
+                hr = h["hour"]
+                if hr not in peak_map[platform]:
+                    peak_map[platform][hr] = {"orders": 0, "revenue": 0.0}
+                peak_map[platform][hr]["orders"] += h["orders"]
+                peak_map[platform][hr]["revenue"] = round(peak_map[platform][hr]["revenue"] + h["revenue"], 2)
+
         for j in r.get("tax", {}).get("by_jurisdiction", []):
             tax_map[j["name"]] = round(tax_map.get(j["name"], 0) + j["amount"], 2)
             tax_total += j["amount"]
 
+    def _fmt_hour(h):
+        return f"{'12' if h % 12 == 0 else h % 12}{'am' if h < 12 else 'pm'}"
+
     platform_list = sorted(
-        [{"platform": k, **v, "revenue_pct": round(v["revenue"] / revenue_total * 100, 1) if revenue_total else 0}
-         for k, v in platform_map.items()],
+        [{
+            "platform": k,
+            "orders": v["orders"],
+            "revenue": v["revenue"],
+            "tips": v["tips"],
+            "revenue_pct": round(v["revenue"] / revenue_total * 100, 1) if revenue_total else 0,
+            "avg_ticket": round(v["revenue"] / v["orders"], 2) if v["orders"] else 0,
+            "void_count": v["void_count"],
+            "void_rate": 0,  # can't recompute without total_orders across merged months
+            "commission_est": v["commission_est"],
+        } for k, v in platform_map.items()],
         key=lambda x: x["revenue"], reverse=True
     )
     top_modifiers = sorted(
@@ -1902,12 +2027,20 @@ def _merge_deep_results(results: list[dict]) -> dict:
         key=lambda x: x["count"], reverse=True
     )[:20]
 
+    peak_hours = {
+        p: sorted([{"hour": h, "label": _fmt_hour(h), "orders": v["orders"], "revenue": round(v["revenue"], 2)}
+                   for h, v in hours.items()], key=lambda x: x["hour"])
+        for p, hours in peak_map.items()
+    }
+
     return {
         "platform_breakdown": platform_list,
         "discounts": {"items": sorted([{"name": k, **v} for k, v in discount_map.items()], key=lambda x: x["total"], reverse=True), "total": round(sum(v["total"] for v in discount_map.values()), 2)},
         "top_modifiers": top_modifiers,
         "items_by_platform": {p: sorted([{"name": n, "qty": q} for n, q in items.items()], key=lambda x: x["qty"], reverse=True)[:10] for p, items in items_platform.items()},
+        "peak_hours": peak_hours,
         "tax": {"by_jurisdiction": sorted([{"name": k, "amount": v} for k, v in tax_map.items()], key=lambda x: x["amount"], reverse=True), "total": round(tax_total, 2)},
         "revenue_total": round(revenue_total, 2),
         "order_count": order_count,
+        "total_commission_est": round(sum(p["commission_est"] for p in platform_list), 2),
     }

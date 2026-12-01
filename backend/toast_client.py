@@ -40,6 +40,14 @@ _token_cache: dict = {}  # {"access_token": str, "exp": int}
 _auth_lock = asyncio.Lock()      # prevents concurrent re-auth (would cause 429)
 _api_semaphore = asyncio.Semaphore(4)  # all requests — total concurrency cap
 _slow_semaphore = asyncio.Semaphore(2)  # historical (slow) requests only — max 2 slots, leaves 2 reserved for fast
+_http_client: httpx.AsyncClient | None = None  # reused connection pool
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(timeout=30)
+    return _http_client
 
 
 def _decode_exp(token: str) -> int:
@@ -66,13 +74,13 @@ async def _authenticate() -> str:
     if not client_id or not client_secret:
         raise RuntimeError("TOAST_CLIENT_ID and TOAST_CLIENT_SECRET must be set in .env")
 
-    async with httpx.AsyncClient() as client:
-        r = await client.post(
-            f"{BASE}/authentication/v1/authentication/login",
-            json={"clientId": client_id, "clientSecret": client_secret, "userAccessType": "TOAST_MACHINE_CLIENT"},
-        )
-        r.raise_for_status()
-        data = r.json()
+    client = _get_client()
+    r = await client.post(
+        f"{BASE}/authentication/v1/authentication/login",
+        json={"clientId": client_id, "clientSecret": client_secret, "userAccessType": "TOAST_MACHINE_CLIENT"},
+    )
+    r.raise_for_status()
+    data = r.json()
 
     token = data["token"]["accessToken"]
     _token_cache["access_token"] = token
@@ -108,17 +116,16 @@ async def toast_get(path: str, restaurant_key: str, params: dict = None, _retry:
             for attempt in range(_retry):
                 try:
                     token = await get_token()
-                    async with httpx.AsyncClient() as client:
-                        r = await client.get(
-                            f"{BASE}{path}",
-                            params=params,
-                            headers={
-                                "Authorization": f"Bearer {token}",
-                                "Toast-Restaurant-External-ID": guid,
-                                "Accept": "application/json",
-                            },
-                            timeout=30,
-                        )
+                    client = _get_client()
+                    r = await client.get(
+                        f"{BASE}{path}",
+                        params=params,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Toast-Restaurant-External-ID": guid,
+                            "Accept": "application/json",
+                        },
+                    )
                 except (httpx.ConnectError, httpx.TimeoutException) as exc:
                     last_exc = exc
                     await asyncio.sleep(2 ** attempt)

@@ -731,40 +731,9 @@ export function OwnerDashboard({ lang, navigate, requests, period, setPeriod }) 
   const periodEntry     = _periodCache[periodCacheKey];
   const periodData      = periodEntry?.data;
 
-  useEffect(() => {
-    if (!/^\d{4}-\d{2}$/.test(period)) return;
-    if (!periodData?.days) return;
-    const todayStr = new Date().toISOString().slice(0, 10);
-    periodData.days.forEach(day => {
-      if (!day.revenue) return; // skip $0 days (Sunday closed, etc.)
-      const isToday = day.date === todayStr;
-      const dishKey = isToday ? "today" : day.date;
-      const insightKey = isToday ? "today" : day.date;
-      const apiOpts = isToday ? { period: "today" } : { date: day.date };
-      if (!_dishCache[dishKey] && !_dishPending.has(dishKey)) {
-        _dishPending.add(dishKey);
-        api.analytics.topDishes("orange", apiOpts)
-          .then(d => {
-            _dishCache[dishKey] = { data: d, fetchedAt: Date.now() };
-            if (!isToday) _lsSaveDish(dishKey, d); // persist static past days only
-            rerender(n => n + 1);
-          })
-          .catch(() => { _dishCache[dishKey] = { data: null, fetchedAt: Date.now() }; })
-          .finally(() => _dishPending.delete(dishKey));
-      }
-      if (!_insightCache[insightKey] && !_insightPending.has(insightKey)) {
-        _insightPending.add(insightKey);
-        api.analytics.orderInsights("orange", apiOpts)
-          .then(d => {
-            _insightCache[insightKey] = { data: d, fetchedAt: Date.now() };
-            if (!isToday) _lsSaveInsight(insightKey, d); // persist static past days only
-            rerender(n => n + 1);
-          })
-          .catch(() => { _insightCache[insightKey] = { data: null, fetchedAt: Date.now() }; })
-          .finally(() => _insightPending.delete(insightKey));
-      }
-    });
-  }, [period, periodData]);
+  // REMOVED: per-day prefetch burst (was firing 50 calls on month switch)
+  // Month-level top-dishes aggregate already has all data needed for cost calculation.
+  // Per-day detail is loaded lazily via fetchDayDetail() only when owner clicks a specific day.
 
   const periodFetchedAt = periodEntry?.fetchedAt;
 
@@ -775,32 +744,116 @@ export function OwnerDashboard({ lang, navigate, requests, period, setPeriod }) 
     if (!crossTotals[r.item].locations.includes(r.rest)) crossTotals[r.item].locations.push(r.rest);
   });
 
-  // Ingredient cost from today's dishes × recipes
+  // ── Ingredient cost — period-aware ──────────────────────────────────────
+  const _recipes  = loadRecipes();
+  const _ingCosts = loadIngCosts();
+  const _directCosts = loadDirectCosts();
+  // Use top_dishes from the current period's dish cache (month/year/today/yesterday)
+  const _periodDishes = _dishCache[periodCacheKey]?.data?.top_dishes || [];
+  const _periodDishesLoaded = _dishCache[periodCacheKey] != null;
+  const _costRows  = computeUsage(_periodDishes, _recipes, _ingCosts);
+  // Also include direct-cost dishes when computing total (direct cost × qty sold)
+  const _directCostTotal = _periodDishes.reduce((s, d) => {
+    const dc = _directCosts[d.name];
+    return dc != null && !(_recipes[d.name]?.length > 0) ? s + dc * d.qty : s;
+  }, 0);
+  const _periodCost = _costRows.reduce((s, r) => s + (r.cost ?? 0), 0) + _directCostTotal;
+  const _hasCost = Object.values(_recipes).some(ings => ings.some(ing => _ingCosts[`${ing.name}__${ing.unit}`] != null))
+    || Object.keys(_directCosts).length > 0;
+  const _hasAnyIngredients = Object.keys(_ingCosts).length > 0 || Object.keys(_directCosts).length > 0;
+  // Today-specific: dishes with no recipe (only shown when period=today)
   const _todayDishes = _dishCache["today"]?.data?.top_dishes || [];
   const _todayDishesLoaded = _dishCache["today"] != null;
-  const _recipes = loadRecipes();
-  const _ingCosts = loadIngCosts();
-  const _costRows = computeUsage(_todayDishes, _recipes, _ingCosts);
-  const _todayCost = _costRows.reduce((s, r) => s + (r.cost ?? 0), 0);
-  // Show cost section if user has at least one recipe ingredient with a price set —
-  // independent of whether today's dish sales have loaded yet
-  const _hasCost = Object.values(_recipes).some(ings =>
-    ings.some(ing => _ingCosts[`${ing.name}__${ing.unit}`] != null)
-  );
-  const _hasAnyIngredients = Object.keys(_ingCosts).length > 0;
-  // Dishes sold today that have no recipe set — only relevant if user has started adding recipes
-  const _missingRecipes = _hasAnyIngredients && _todayDishesLoaded
-    ? _todayDishes.filter(d => !(_recipes[d.name]?.length > 0)).map(d => d.name)
+  const _missingRecipes = _hasAnyIngredients && _todayDishesLoaded && period === "today"
+    ? _todayDishes.filter(d => !(_recipes[d.name]?.length > 0) && _directCosts[d.name] == null).map(d => d.name)
     : [];
 
   const widgetContent = (id) => {
     if (id === "summary") return (
-      <div style={{ display: "grid", gridTemplateColumns: _hasCost ? "repeat(4, 1fr)" : "repeat(3, 1fr)", gap: 16, marginBottom: 32 }}>
-        <Card><Stat label="Location" value="Orange" sub="Tuk Tuk Thai Street Food" /></Card>
-        <Card><Stat label={tr(lang, "pending_requests")} value={<span style={{ color: pending > 0 ? "var(--accent)" : "var(--fg)" }}>{pending}</span>} sub={<button onClick={() => navigate("owner", "requests")} style={linkBtnStyle()}>{tr(lang, "view")} →</button>} /></Card>
-        <Card><Stat label="Revenue today (Orange)" value={periodLoading && !_periodCache["today"] ? "…" : fmt$(_periodCache["today"]?.data?.total ?? _periodCache["today"]?.data?.days?.[0]?.revenue)} sub={_periodCache["today"]?.data ? `${_periodCache["today"].data.order_count ?? _periodCache["today"].data.days?.[0]?.order_count ?? 0} orders` : periodLoading ? "Fetching…" : "—"} /></Card>
-        {_hasCost && <Card><Stat label="Est. ingredient cost today" value={fmt$(_todayCost)} sub={`${_costRows.length} ingredients tracked`} /></Card>}
-      </div>
+      (() => {
+        const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        const periodLabel = period === "today" ? "Today" : period === "yesterday" ? "Yesterday"
+          : /^\d{4}-\d{2}$/.test(period) ? (() => { const [yr, mo] = period.split("-").map(Number); return `${MONTH_NAMES[mo-1]} ${yr}`; })()
+          : /^\d{4}$/.test(period) ? period : period;
+
+        const revValue  = periodData?.total ?? periodData?.days?.reduce((s, d) => s + d.revenue, 0) ?? null;
+        const ordCount  = periodData?.order_count ?? periodData?.days?.reduce((s, d) => s + (d.order_count || 0), 0) ?? null;
+        const margin    = revValue && _periodCost > 0 ? ((revValue - _periodCost) / revValue * 100) : null;
+
+        return (
+          <div style={{ marginBottom: 32 }}>
+            {/* Top row: big revenue + cost side by side */}
+            <div style={{ display: "grid", gridTemplateColumns: _hasCost ? "1fr 1fr" : "1fr", gap: 16, marginBottom: 16 }}>
+              {/* Revenue card */}
+              <Card>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 12 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)" }}>
+                    Revenue — {periodLabel}
+                  </div>
+                  {periodLoading && <span style={{ fontSize: 11, color: "var(--muted)" }}>loading…</span>}
+                </div>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: 36, fontWeight: 700, marginBottom: 6 }}>
+                  {revValue != null ? fmt$(revValue) : "—"}
+                </div>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+                  {ordCount != null && <span style={{ fontSize: 12, color: "var(--muted)" }}>{ordCount.toLocaleString()} orders</span>}
+                  {ordCount > 0 && revValue > 0 && <span style={{ fontSize: 12, color: "var(--muted)" }}>avg {fmt$(revValue / ordCount)} / order</span>}
+                </div>
+              </Card>
+
+              {/* Cost + margin card */}
+              {_hasCost && (
+                <Card>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 12 }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)" }}>
+                      Est. Ingredient Cost — {periodLabel}
+                    </div>
+                    {!_periodDishesLoaded && <span style={{ fontSize: 11, color: "var(--muted)" }}>loading…</span>}
+                  </div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 36, fontWeight: 700, marginBottom: 6, color: "#dc2626" }}>
+                    {_periodDishesLoaded ? fmt$(_periodCost) : "—"}
+                  </div>
+                  <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+                    <span style={{ fontSize: 12, color: "var(--muted)" }}>{_costRows.length} ingredients</span>
+                    {margin != null && (
+                      <span style={{ fontSize: 12, fontWeight: 600, color: margin >= 60 ? "#16a34a" : margin >= 40 ? "var(--fg)" : "#dc2626" }}>
+                        {margin.toFixed(1)}% margin
+                      </span>
+                    )}
+                  </div>
+                </Card>
+              )}
+            </div>
+
+            {/* Bottom row: pending requests + missing recipes */}
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+              <Card style={{ display: "flex", alignItems: "center", gap: 16 }}>
+                <div style={{ width: 40, height: 40, borderRadius: 10, background: pending > 0 ? "#fffbeb" : "var(--surface-2)", border: `1px solid ${pending > 0 ? "#fde68a" : "var(--line)"}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 16, fontWeight: 700, color: pending > 0 ? "#b45309" : "var(--muted)" }}>{pending}</span>
+                </div>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>Pending requests</div>
+                  {pending > 0
+                    ? <button onClick={() => navigate("owner", "requests")} style={{ fontSize: 12, color: "#b45309", background: "transparent", border: 0, cursor: "pointer", fontFamily: "inherit", padding: 0, fontWeight: 600 }}>Review now →</button>
+                    : <div style={{ fontSize: 12, color: "var(--muted)" }}>All clear</div>}
+                </div>
+              </Card>
+
+              <Card style={{ display: "flex", alignItems: "center", gap: 16 }}>
+                <div style={{ width: 40, height: 40, borderRadius: 10, background: _missingRecipes.length > 0 ? "#fef2f2" : "var(--surface-2)", border: `1px solid ${_missingRecipes.length > 0 ? "#fecaca" : "var(--line)"}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 16, fontWeight: 700, color: _missingRecipes.length > 0 ? "#dc2626" : "var(--muted)" }}>{_missingRecipes.length}</span>
+                </div>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>Dishes without recipe</div>
+                  {_missingRecipes.length > 0
+                    ? <button onClick={() => navigate("owner", "menu")} style={{ fontSize: 12, color: "#dc2626", background: "transparent", border: 0, cursor: "pointer", fontFamily: "inherit", padding: 0, fontWeight: 600 }}>Set up in Menu →</button>
+                    : <div style={{ fontSize: 12, color: "var(--muted)" }}>{_hasAnyIngredients ? "All dishes tracked" : "Add recipes in Menu"}</div>}
+                </div>
+              </Card>
+            </div>
+          </div>
+        );
+      })()
     );
 
     if (id === "revenue") return (
@@ -1161,47 +1214,58 @@ export function OwnerDashboard({ lang, navigate, requests, period, setPeriod }) 
 
     if (id === "restaurants") return (
       <div style={{ marginBottom: 32 }}>
-        <SectionTitle sub="Click a location to see its details">{tr(lang, "by_restaurant")}</SectionTitle>
+        <SectionTitle sub="Connected locations — add Santa Ana &amp; Irvine when credentials are ready">{tr(lang, "by_restaurant")}</SectionTitle>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16, marginTop: 16 }}>
-          {RESTAURANTS.map((rest) => {
+          {RESTAURANTS.filter(r => r.toastConnected).map((rest) => {
             const restReqs = requests.filter((r) => r.rest === rest.id && r.status === "pending");
-            const waiting = !rest.toastConnected;
+            const connected = rest.toastConnected;
+            const revData = rest.id === "orange" ? (_periodCache["today"]?.data ?? null) : null;
+            const rev = revData?.total ?? revData?.days?.[0]?.revenue ?? null;
+            const orders = revData?.order_count ?? revData?.days?.[0]?.order_count ?? null;
             return (
-              <Card key={rest.id} onClick={() => navigate("owner", "restaurant", { id: rest.id })} role="button" style={{ cursor: "pointer", transition: "box-shadow 120ms", display: "flex", flexDirection: "column", gap: 16 }}>
-                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+              <Card key={rest.id} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between" }}>
                   <div>
-                    <div style={{ fontSize: 16, fontWeight: 600 }}>Tuk Tuk Thai</div>
-                    <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 2 }}>{rest.name}</div>
+                    <div style={{ fontSize: 15, fontWeight: 600 }}>{rest.name}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{rest.address || "Tuk Tuk Thai Street Food"}</div>
                   </div>
-                  <StatusPill kind={rest.toastConnected ? "ok" : "neutral"}>{rest.toastConnected ? tr(lang, "api_connected") : tr(lang, "waiting_info")}</StatusPill>
+                  <StatusPill kind={connected ? "ok" : "neutral"}>{connected ? "Live" : "Pending"}</StatusPill>
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-                  <div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>{tr(lang, "revenue")}</div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 500, color: waiting ? "var(--line-strong)" : "var(--fg)" }}>
-                      {waiting ? "—" : rest.id === "orange" ? fmt$(_periodCache["today"]?.data?.total ?? _periodCache["today"]?.data?.days?.[0]?.revenue) : "—"}
+                {connected ? (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 3 }}>Today's revenue</div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 18, fontWeight: 700 }}>{rev != null ? fmt$(rev) : "—"}</div>
+                      {orders != null && <div style={{ fontSize: 11, color: "var(--muted)" }}>{orders} orders</div>}
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
-                      {waiting ? "No data yet" : rest.id === "orange" && _periodCache["today"]?.data ? `${_periodCache["today"].data.order_count ?? _periodCache["today"].data.days?.[0]?.order_count ?? 0} orders today` : "—"}
+                    <div>
+                      <div style={{ fontSize: 10, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 3 }}>Pending requests</div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 18, fontWeight: 700, color: restReqs.length > 0 ? "#b45309" : "var(--fg)" }}>{restReqs.length}</div>
+                      {restReqs.length > 0 && <button onClick={() => navigate("owner", "requests")} style={{ fontSize: 11, color: "#b45309", background: "transparent", border: 0, cursor: "pointer", fontFamily: "inherit", padding: 0, fontWeight: 600 }}>Review →</button>}
                     </div>
                   </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>{tr(lang, "cost")}</div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 500, color: "var(--line-strong)" }}>—</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Milestone 4</div>
+                ) : (
+                  <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.5 }}>
+                    Waiting for Toast credentials.<br />Add the restaurant GUID and API key to connect.
                   </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {restReqs.length > 0 ? <span style={{ color: "var(--accent)", fontWeight: 500 }}>{restReqs.length} pending request{restReqs.length > 1 ? "s" : ""}</span> : "No pending requests"}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--accent)", fontWeight: 500 }}>
-                    {tr(lang, "view_location")} <Icon name="arrow_right" size={13} />
-                  </div>
+                )}
+                <div style={{ paddingTop: 10, borderTop: "1px solid var(--line)", fontSize: 11, color: "var(--muted)", display: "flex", justifyContent: "space-between" }}>
+                  <span>GUID: <span style={{ fontFamily: "var(--font-mono)" }}>{rest.toastGuid ? rest.toastGuid.slice(0, 8) + "…" : "—"}</span></span>
+                  {!connected && <span style={{ color: "#b45309", fontWeight: 600 }}>Not connected</span>}
                 </div>
               </Card>
             );
           })}
+
+            {/* Add location hint — shown only when fewer than 3 locations connected */}
+          {RESTAURANTS.filter(r => !r.toastConnected).length > 0 && (
+            <div style={{ gridColumn: `span ${Math.min(3 - RESTAURANTS.filter(r => r.toastConnected).length, 2)}`, display: "flex", alignItems: "center", justifyContent: "center", padding: 24, border: "1px dashed var(--line)", borderRadius: 12, color: "var(--muted)", fontSize: 13, lineHeight: 1.6, textAlign: "center" }}>
+              <div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Add more locations</div>
+                <div style={{ fontSize: 12 }}>Provide a Toast Restaurant GUID + credentials in <code style={{ background: "var(--surface-2)", padding: "1px 5px", borderRadius: 4, fontSize: 11 }}>toast_client.py</code> to connect Santa Ana or Irvine.</div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1422,9 +1486,18 @@ export function OwnerRestaurantDetail({ lang, navigate, requests, setRequests, t
 export function OwnerRequests({ lang, navigate, requests, setRequests, toast }) {
   const [filter, setFilter] = useState("pending");
   const [restFilter, setRestFilter] = useState("all");
+  const [search, setSearch] = useState("");
   const filtered = requests
     .filter((q) => filter === "all" || q.status === filter)
-    .filter((q) => restFilter === "all" || q.rest === restFilter);
+    .filter((q) => restFilter === "all" || q.rest === restFilter)
+    .filter((q) => {
+      if (!search) return true;
+      const s = search.toLowerCase();
+      const item = getItem(q.item);
+      return (item?.name || q.item || "").toLowerCase().includes(s) ||
+             (q.by || "").toLowerCase().includes(s) ||
+             (q.note || "").toLowerCase().includes(s);
+    });
 
   const act = (id, status) => {
     setRequests((rs) => rs.map((r) => (r.id === id ? { ...r, status } : r)));
@@ -1438,8 +1511,31 @@ export function OwnerRequests({ lang, navigate, requests, setRequests, toast }) 
       </button>
       <PageHeader title={tr(lang, "stock_requests")} sub={tr(lang, "stock_requests_sub")} />
 
-      <div style={{ display: "flex", gap: 12, marginBottom: 20, alignItems: "center" }}>
-        {/* Status filter */}
+      {/* ── Summary stats row ── */}
+      {(() => {
+        const pending  = requests.filter(q => q.status === "pending").length;
+        const approved = requests.filter(q => q.status === "approved").length;
+        const rejected = requests.filter(q => q.status === "rejected").length;
+        return (
+          <div style={{ display: "flex", gap: 16, marginBottom: 16, flexWrap: "wrap" }}>
+            {[
+              { label: "Pending",  count: pending,  color: "#b45309", bg: "#fffbeb",  border: "#fde68a" },
+              { label: "Approved", count: approved, color: "#16a34a", bg: "#f0fdf4",  border: "#bbf7d0" },
+              { label: "Rejected", count: rejected, color: "#dc2626", bg: "#fef2f2",  border: "#fecaca" },
+              { label: "Total",    count: requests.length, color: "var(--muted)", bg: "var(--surface-2)", border: "var(--line)" },
+            ].map(s => (
+              <div key={s.label} style={{ padding: "8px 16px", borderRadius: 8, background: s.bg, border: `1px solid ${s.border}`, display: "flex", alignItems: "baseline", gap: 8 }}>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 700, color: s.color }}>{s.count}</span>
+                <span style={{ fontSize: 12, color: s.color, fontWeight: 500 }}>{s.label}</span>
+              </div>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* ── Filters + Search ── */}
+      <div style={{ display: "flex", gap: 10, marginBottom: 20, alignItems: "center", flexWrap: "wrap" }}>
+        {/* Status tabs */}
         <div style={{ display: "flex", gap: 4, padding: 4, background: "var(--surface-2)", borderRadius: 10 }}>
           {["pending", "approved", "rejected", "all"].map((k) => {
             const count = k === "all" ? requests.length : requests.filter((q) => q.status === k).length;
@@ -1456,7 +1552,29 @@ export function OwnerRequests({ lang, navigate, requests, setRequests, toast }) 
           <option value="all">All locations</option>
           {RESTAURANTS.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
         </select>
+        {/* Search */}
+        <div style={{ position: "relative", flex: 1, minWidth: 180 }}>
+          <Icon name="search" size={13} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", pointerEvents: "none" }} />
+          <input
+            value={search} onChange={e => setSearch(e.target.value)}
+            placeholder="Search item, worker, note…"
+            style={{ width: "100%", boxSizing: "border-box", height: 34, paddingLeft: 30, paddingRight: 10, border: "1px solid var(--line)", borderRadius: 8, background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 13, outline: "none" }}
+          />
+          {search && <button onClick={() => setSearch("")} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "transparent", border: 0, cursor: "pointer", color: "var(--muted)", fontSize: 14, lineHeight: 1 }}>×</button>}
+        </div>
+        {filtered.length !== requests.length && (
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>{filtered.length} result{filtered.length !== 1 ? "s" : ""}</span>
+        )}
       </div>
+
+      {/* OLD filter bar — commented out, replaced above
+      <div style={{ display: "flex", gap: 12, marginBottom: 20, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 4, padding: 4, background: "var(--surface-2)", borderRadius: 10 }}>
+          {["pending", "approved", "rejected", "all"].map((k) => { ... })}
+        </div>
+        <select ...>...</select>
+      </div>
+      */}
 
       <Card padded={false}>
         {filtered.length === 0 ? (
@@ -1475,7 +1593,8 @@ export function OwnerRequests({ lang, navigate, requests, setRequests, toast }) 
               </div>
               <div style={{ fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>{q.qty} <span style={{ color: "var(--muted)" }}>{item?.unit}</span></div>
               <div><VendorTag vendor={item?.vendor || "—"} /></div>
-              <div style={{ color: "var(--muted)", fontSize: 12 }}>{fmtAgo(q.when, lang)}</div>
+              {/* OLD: muted time */}
+              <div style={{ fontSize: 12, fontWeight: q.status === "pending" && q.when > 60 ? 600 : 400, color: q.status === "pending" && q.when > 60 ? "#dc2626" : "var(--muted)" }}>{fmtAgo(q.when, lang)}</div>
               <div><StatusPill kind={q.status}>{tr(lang, q.status)}</StatusPill></div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 {q.status === "pending" && (
@@ -1663,10 +1782,7 @@ function _periodApiParam(up) {
   if (up === "today") return { period: "today" };
   if (up === "yesterday") return { period: "yesterday" };
   if (/^\d{4}-\d{2}$/.test(up)) return { month: up };
-  if (/^\d{4}$/.test(up)) {
-    const now = new Date();
-    return parseInt(up) === now.getFullYear() ? { period: "this_year" } : { period: "past_year" };
-  }
+  if (/^\d{4}$/.test(up)) return { year: up };
   return { period: "today" };
 }
 
@@ -1749,12 +1865,14 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
   const [insightLoading, setInsightLoading] = useState(false);
   const [chartLoading, setChartLoading] = useState(false);
   const [smartLoading, setSmartLoading] = useState(false);
-  const [ordersDeepLoading, setOrdersDeepLoading] = useState(false); // TESTING FOR NOW
-  const [selectedModifier, setSelectedModifier] = useState(null); // TESTING FOR NOW — modifier drill-down
+  const [ordersDeepLoading, setOrdersDeepLoading] = useState(false);
+  const [selectedModifier, setSelectedModifier] = useState(null);
   const [, rerender] = useState(0);
   const [, rerenderSmart] = useState(0);
-  const [, rerenderDeep] = useState(0); // TESTING FOR NOW
+  const [, rerenderDeep] = useState(0);
   const [topN] = useState(5);
+  const [analyticsTab, setAnalyticsTab] = useState("revenue"); // revenue | menu | operations | channels
+  const [channelTab, setChannelTab] = useState("overview"); // overview | discounts | modifiers | items | peaks | tax
 
 
 
@@ -1857,9 +1975,9 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
       <button onClick={() => navigate("owner", "dashboard")} style={{ background: "transparent", border: 0, padding: 0, color: "var(--accent)", cursor: "pointer", fontFamily: "inherit", fontSize: 12, fontWeight: 500, marginBottom: 16, display: "inline-flex", alignItems: "center", gap: 4 }}>
         <Icon name="arrow_left" size={14} /> {tr(lang, "dashboard")}
       </button>
-      <PageHeader title="Analytics" sub="Top selling dishes and revenue trends — Orange" />
+      <PageHeader title="Analytics" sub="Orange — use the period selector (bottom-right) to change time range" />
 
-      {/* ── Period label ── */}
+      {/* ── Period label + Refresh ── */}
       {(() => {
         const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
         const periodLabel = (up) => {
@@ -1869,7 +1987,6 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           if (/^\d{4}$/.test(up)) return up;
           return up;
         };
-        // Show "Mar 1 – May 15 · last fetched 2:34 PM" for current month only
         const todayStr = new Date().toISOString().slice(0, 10);
         const isCurrentMonth = /^\d{4}-\d{2}$/.test(unifiedPeriod) && unifiedPeriod === todayStr.slice(0, 7);
         const fetchedAt = _dishCache[cacheKey]?.fetchedAt;
@@ -1880,10 +1997,10 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           const today = new Date();
           const to = `${MONTH_NAMES[today.getMonth()]} ${today.getDate()}`;
           const fetchedTime = fetchedAt ? new Date(fetchedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-          dateRangeLabel = `${from} – ${to}${fetchedTime ? ` · last fetched ${fetchedTime}` : ""}`;
+          dateRangeLabel = `${from} – ${to}${fetchedTime ? ` · fetched ${fetchedTime}` : ""}`;
         }
         return (
-          <div style={{ marginBottom: 28, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ marginBottom: 20, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ fontSize: 13, color: "var(--muted)" }}>
               Showing: <strong style={{ color: "var(--fg)" }}>{periodLabel(unifiedPeriod)}</strong>
               {dateRangeLabel && <span style={{ marginLeft: 8, fontSize: 12, color: "var(--muted)", fontWeight: 400 }}>({dateRangeLabel})</span>}
@@ -1896,6 +2013,30 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           </div>
         );
       })()}
+
+      {/* ── Top-level tab bar ── */}
+      {(() => {
+        const TABS = [
+          { k: "revenue",    label: "Revenue" },
+          { k: "menu",       label: "Menu & Service" },
+          { k: "operations", label: "Operations" },
+          { k: "channels",   label: "Channels" },
+        ];
+        return (
+          <div style={{ display: "flex", gap: 2, marginBottom: 28, borderBottom: "1px solid var(--line)", paddingBottom: 0 }}>
+            {TABS.map(t => (
+              <button key={t.k} onClick={() => setAnalyticsTab(t.k)} style={{
+                padding: "8px 18px", background: "transparent", border: 0, borderBottom: analyticsTab === t.k ? "2px solid var(--fg)" : "2px solid transparent",
+                marginBottom: -1, cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: analyticsTab === t.k ? 700 : 400,
+                color: analyticsTab === t.k ? "var(--fg)" : "var(--muted)", transition: "color 0.15s",
+              }}>{t.label}</button>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* ══ REVENUE TAB ══════════════════════════════════════════════════════ */}
+      <div style={{ display: analyticsTab === "revenue" ? "block" : "none" }}>
 
       {/* ── Revenue chart — only for month/year views ── */}
       {(unifiedPeriod !== "today" && unifiedPeriod !== "yesterday") && <div style={{ marginBottom: 32 }}>
@@ -1934,6 +2075,11 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           )}
         </Card>
       </div>}
+
+      </div>{/* end REVENUE TAB */}
+
+      {/* ══ MENU & SERVICE TAB ═══════════════════════════════════════════════ */}
+      <div style={{ display: analyticsTab === "menu" ? "block" : "none" }}>
 
       {/* ── Top dishes ── */}
       <div style={{ marginBottom: 32 }}>
@@ -2059,6 +2205,11 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           </div>
         );
       })()}
+
+      </div>{/* end MENU TAB */}
+
+      {/* ══ OPERATIONS TAB ═══════════════════════════════════════════════════ */}
+      <div style={{ display: analyticsTab === "operations" ? "block" : "none" }}>
 
       {/* ── Order insights ── */}
       <div style={{ marginBottom: 32 }}>
@@ -2426,7 +2577,13 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
                       Load last month's Order Insights to see fee data.
                     </div>
                     <button
-                      onClick={() => { fetchInsights("last_month", true); fetchSmart(true); }}
+                      onClick={() => {
+                        const _now = new Date();
+                        const _lm = new Date(_now.getFullYear(), _now.getMonth() - 1, 1);
+                        const _lmKey = `${_lm.getFullYear()}-${String(_lm.getMonth() + 1).padStart(2, "0")}`;
+                        fetchInsights(_lmKey, true);
+                        fetchSmart(true);
+                      }}
                       style={{ padding: "6px 14px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--fg)", color: "var(--bg)", fontFamily: "inherit", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
                     >
                       Load now
@@ -2507,15 +2664,355 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
         );
       })()}
 
-      {/* ── TESTING FOR NOW ── Orders Deep Analytics ──
-          Delete the entire block below (until END TESTING BLOCK comment) if told to remove. */}
+      </div>{/* end OPERATIONS TAB */}
 
-      <div style={{ marginBottom: 16 }}>
-        <SectionTitle sub="Platform · Discounts · Modifiers · Items by Channel · Tax — TESTING">Order Deep Analytics</SectionTitle>
-      </div>
+      {/* ══ CHANNELS TAB ═════════════════════════════════════════════════════ */}
+      <div style={{ display: analyticsTab === "channels" ? "block" : "none" }}>
 
-      {/* ── Platform Breakdown ── */}
+      <PageHeader title="Channel Analytics" sub="How revenue is distributed across DoorDash, Uber Eats, dine-in, and more" />
+
+      {/* ── Channel sub-tab bar ── */}
       {(() => {
+        const CTABS = [
+          { k: "overview",   label: "Overview" },
+          { k: "discounts",  label: "Discounts" },
+          { k: "modifiers",  label: "Modifiers" },
+          { k: "items",      label: "Items by Channel" },
+          { k: "peaks",      label: "Peak Hours" },
+          { k: "tax",        label: "Tax" },
+        ];
+        return (
+          <div style={{ display: "flex", gap: 2, marginBottom: 28, borderBottom: "1px solid var(--line)", paddingBottom: 0 }}>
+            {CTABS.map(t => (
+              <button key={t.k} onClick={() => setChannelTab(t.k)} style={{
+                padding: "7px 14px", background: "transparent", border: 0, borderBottom: channelTab === t.k ? "2px solid var(--fg)" : "2px solid transparent",
+                marginBottom: -1, cursor: "pointer", fontFamily: "inherit", fontSize: 12, fontWeight: channelTab === t.k ? 700 : 400,
+                color: channelTab === t.k ? "var(--fg)" : "var(--muted)",
+              }}>{t.label}</button>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* ── Overview: Platform breakdown + commission + avg ticket + void rate ── */}
+      <div style={{ display: channelTab === "overview" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const platforms = deep?.platform_breakdown || [];
+        const totalCommission = deep?.total_commission_est || 0;
+        const PLATFORM_COLORS = { "In Store": "#18181b", "DoorDash": "#ef4444", "Uber Eats": "#000000", "Kiosk": "#6366f1", "Toast Pickup App": "#0ea5e9" };
+        const isThirdParty = (p) => ["DoorDash", "Uber Eats", "Grubhub", "Postmates"].includes(p);
+        const thirdPartyRevenue = platforms.filter(p => isThirdParty(p.platform)).reduce((s, p) => s + p.revenue, 0);
+        const thirdPartyCommission = platforms.filter(p => isThirdParty(p.platform)).reduce((s, p) => s + (p.commission_est ?? 0), 0);
+
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !platforms.length ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No channel data for this period</div></Card>
+        ) : (
+          <div>
+            {/* Summary row */}
+            {thirdPartyRevenue > 0 && (
+              <div style={{ marginBottom: 20, padding: "14px 18px", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, display: "flex", gap: 32, alignItems: "center", flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#b45309", marginBottom: 2 }}>3rd-party revenue</div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 22, fontWeight: 700, color: "#b45309" }}>${thirdPartyRevenue.toFixed(2)}</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#dc2626", marginBottom: 2 }}>Est. commission paid (~27%)</div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 22, fontWeight: 700, color: "#dc2626" }}>${thirdPartyCommission.toFixed(2)}</div>
+                </div>
+                <div style={{ fontSize: 12, color: "#92400e", maxWidth: 280, lineHeight: 1.5 }}>
+                  Shifting these orders to your own Toast Online link would save ~${thirdPartyCommission.toFixed(0)}.
+                </div>
+              </div>
+            )}
+
+            {/* Platform cards */}
+            <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(platforms.length, 3)}, 1fr)`, gap: 16, marginBottom: 24 }}>
+              {platforms.map(p => (
+                <Card key={p.platform}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{p.platform}</div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {isThirdParty(p.platform) && <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 8, background: "#fef3c7", color: "#b45309", border: "1px solid #fde68a", fontWeight: 700 }}>3P</span>}
+                      {(p.void_rate ?? 0) > 0 && <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 8, background: "#fef2f2", color: "#dc2626", border: "1px solid #fecaca", fontWeight: 700 }}>{p.void_rate}% void</span>}
+                    </div>
+                  </div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 26, fontWeight: 700, marginBottom: 4 }}>${p.revenue.toFixed(2)}</div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 12 }}>{p.revenue_pct}% of revenue · {p.orders} orders</div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Avg ticket</div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 14, fontWeight: 600 }}>${(p.avg_ticket ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Tips</div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 14, fontWeight: 600, color: "#16a34a" }}>${p.tips.toFixed(2)}</div>
+                    </div>
+                    {(p.commission_est ?? 0) > 0 && (
+                      <div style={{ gridColumn: "1 / -1" }}>
+                        <div style={{ fontSize: 10, color: "#dc2626", textTransform: "uppercase", letterSpacing: "0.05em" }}>Est. commission</div>
+                        <div style={{ fontFamily: "var(--font-mono)", fontSize: 14, fontWeight: 600, color: "#dc2626" }}>${(p.commission_est ?? 0).toFixed(2)}</div>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              ))}
+            </div>
+
+            {/* Revenue bar chart */}
+            <Card>
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 14, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Revenue share</div>
+              {platforms.map(p => (
+                <div key={p.platform} style={{ marginBottom: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 4 }}>
+                    <span style={{ fontWeight: 600 }}>{p.platform}</span>
+                    <span style={{ fontFamily: "var(--font-mono)" }}>${p.revenue.toFixed(2)} <span style={{ color: "var(--muted)" }}>({p.revenue_pct}%)</span></span>
+                  </div>
+                  <div style={{ height: 7, borderRadius: 4, background: "var(--line)", overflow: "hidden" }}>
+                    <div style={{ height: "100%", width: `${p.revenue_pct}%`, background: PLATFORM_COLORS[p.platform] || "#71717a", borderRadius: 4 }} />
+                  </div>
+                </div>
+              ))}
+            </Card>
+          </div>
+        );
+      })()}
+      </div>{/* end overview sub-tab */}
+
+      {/* ── Discounts ── */}
+      <div style={{ display: channelTab === "discounts" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const disc = deep?.discounts;
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !disc || !disc.items.length ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No discounts applied in this period</div></Card>
+        ) : (
+          <Card>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 20 }}>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 28, fontWeight: 700, color: "#dc2626" }}>${disc.total.toFixed(2)}</span>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>total discounted this period</span>
+            </div>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ borderBottom: "1px solid var(--line)" }}>
+                  {["Discount type", "Times used", "Total $"].map(h => (
+                    <th key={h} style={{ textAlign: "left", fontSize: 11, fontWeight: 700, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", paddingBottom: 8, paddingRight: 16 }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {disc.items.map(d => (
+                  <tr key={d.name} style={{ borderBottom: "1px solid var(--line)" }}>
+                    <td style={{ padding: "10px 16px 10px 0", fontSize: 13, fontWeight: 500 }}>{d.name === "Unknown" ? "Untracked" : d.name}</td>
+                    <td style={{ padding: "10px 16px 10px 0", fontFamily: "var(--font-mono)", fontSize: 13 }}>{d.count}×</td>
+                    <td style={{ padding: "10px 0", fontFamily: "var(--font-mono)", fontSize: 13, fontWeight: 600, color: "#dc2626" }}>${d.total.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {disc.items.some(d => d.name === "Unknown") && (
+              <div style={{ marginTop: 12, fontSize: 12, color: "var(--muted)" }}>"Untracked" = discount applied without a named type in Toast.</div>
+            )}
+          </Card>
+        );
+      })()}
+      </div>{/* end discounts sub-tab */}
+
+      {/* ── Modifiers ── */}
+      <div style={{ display: channelTab === "modifiers" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const mods = deep?.top_modifiers || [];
+        const maxCount = mods[0]?.count || 1;
+        const activeMod = mods.find(m => m.name === selectedModifier);
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !mods.length ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No modifier data for this period</div></Card>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: activeMod ? "1fr 1fr" : "1fr", gap: 16 }}>
+            <Card>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 12 }}>Click a modifier to see which dishes it's applied to</div>
+              {mods.map(m => (
+                <button key={m.name} onClick={() => setSelectedModifier(prev => prev === m.name ? null : m.name)} style={{
+                  display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "7px 8px", marginBottom: 4,
+                  borderRadius: 7, border: "1px solid", borderColor: selectedModifier === m.name ? "var(--fg)" : "transparent",
+                  background: selectedModifier === m.name ? "var(--surface-2)" : "transparent", cursor: "pointer", textAlign: "left",
+                }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: selectedModifier === m.name ? 700 : 500, marginBottom: 3 }}>{m.name}</div>
+                    <div style={{ height: 4, borderRadius: 2, background: "var(--line)", overflow: "hidden" }}>
+                      <div style={{ height: "100%", width: `${(m.count / maxCount) * 100}%`, background: selectedModifier === m.name ? "var(--fg)" : "#71717a", borderRadius: 2 }} />
+                    </div>
+                  </div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 13, fontWeight: 700, minWidth: 32, textAlign: "right" }}>{m.count}×</div>
+                </button>
+              ))}
+            </Card>
+            {activeMod && (
+              <Card>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 16 }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{activeMod.name}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Dishes this modifier was applied to</div>
+                  </div>
+                  <button onClick={() => setSelectedModifier(null)} style={{ background: "transparent", border: 0, cursor: "pointer", color: "var(--muted)", fontSize: 16, padding: 2 }}>✕</button>
+                </div>
+                {activeMod.dishes.map((d, i) => {
+                  const maxD = activeMod.dishes[0]?.count || 1;
+                  return (
+                    <div key={d.name} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: i < activeMod.dishes.length - 1 ? "1px solid var(--line)" : "none" }}>
+                      <div style={{ flex: 1 }}>
+                        <div style={{ fontSize: 13, fontWeight: i === 0 ? 700 : 400 }}>{d.name}</div>
+                        <div style={{ height: 4, borderRadius: 2, background: "var(--line)", overflow: "hidden", marginTop: 3 }}>
+                          <div style={{ height: "100%", width: `${(d.count / maxD) * 100}%`, background: "var(--fg)", borderRadius: 2 }} />
+                        </div>
+                      </div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 13, fontWeight: 700, minWidth: 32, textAlign: "right" }}>{d.count}×</div>
+                    </div>
+                  );
+                })}
+                <div style={{ marginTop: 14, fontSize: 11, color: "var(--muted)" }}>{activeMod.count} total uses across {activeMod.dishes.length} dish{activeMod.dishes.length !== 1 ? "es" : ""}</div>
+              </Card>
+            )}
+          </div>
+        );
+      })()}
+      </div>{/* end modifiers sub-tab */}
+
+      {/* ── Items by Channel ── */}
+      <div style={{ display: channelTab === "items" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const byPlatform = deep?.items_by_platform || {};
+        const platformKeys = Object.keys(byPlatform);
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !platformKeys.length ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No data for this period</div></Card>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(platformKeys.length, 3)}, 1fr)`, gap: 16 }}>
+            {platformKeys.map(platform => {
+              const items = byPlatform[platform];
+              const maxQty = items[0]?.qty || 1;
+              return (
+                <Card key={platform}>
+                  <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 12 }}>{platform}</div>
+                  {items.map((item, i) => (
+                    <div key={item.name} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderBottom: i < items.length - 1 ? "1px solid var(--line)" : "none" }}>
+                      <div style={{ flex: 1, fontSize: 12, fontWeight: i === 0 ? 600 : 400 }}>{item.name}</div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, fontWeight: 700 }}>{item.qty}×</div>
+                      <div style={{ width: 48, height: 4, borderRadius: 2, background: "var(--line)", overflow: "hidden" }}>
+                        <div style={{ height: "100%", width: `${(item.qty / maxQty) * 100}%`, background: "var(--fg)", borderRadius: 2 }} />
+                      </div>
+                    </div>
+                  ))}
+                </Card>
+              );
+            })}
+          </div>
+        );
+      })()}
+      </div>{/* end items sub-tab */}
+
+      {/* ── Peak Hours ── */}
+      <div style={{ display: channelTab === "peaks" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const peakHours = deep?.peak_hours || {};
+        const platforms = Object.keys(peakHours);
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !platforms.length ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No hour data for this period</div></Card>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {platforms.map(platform => {
+              const hours = peakHours[platform];
+              if (!hours.length) return null;
+              const maxOrders = Math.max(...hours.map(h => h.orders));
+              const peakHour = hours.reduce((a, b) => a.orders >= b.orders ? a : b);
+              return (
+                <Card key={platform}>
+                  <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 16 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{platform}</div>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>Peak: <strong style={{ color: "var(--fg)" }}>{peakHour.label}</strong> · {peakHour.orders} orders · ${peakHour.revenue.toFixed(2)}</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 72 }}>
+                    {hours.map(h => {
+                      const barH = maxOrders > 0 ? Math.max(4, Math.round((h.orders / maxOrders) * 72)) : 4;
+                      const isPeak = h.label === peakHour.label;
+                      return (
+                        <div key={h.hour} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center" }} title={`${h.label}: ${h.orders} orders · $${h.revenue.toFixed(2)}`}>
+                          <div style={{ width: "100%", height: barH, borderRadius: "3px 3px 0 0", background: isPeak ? "var(--fg)" : "var(--surface-2)", border: isPeak ? "none" : "1px solid var(--line)", boxSizing: "border-box" }} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: "flex", gap: 4, marginTop: 4 }}>
+                    {hours.map(h => (
+                      <div key={h.hour} style={{ flex: 1, textAlign: "center", fontSize: 9, color: h.label === peakHour.label ? "var(--fg)" : "var(--muted)", fontWeight: h.label === peakHour.label ? 700 : 400 }}>
+                        {h.label}
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        );
+      })()}
+      </div>{/* end peaks sub-tab */}
+
+      {/* ── Tax ── */}
+      <div style={{ display: channelTab === "tax" ? "block" : "none" }}>
+      {(() => {
+        const deep = _ordersDeepCache[cacheKey]?.data;
+        const tax = deep?.tax;
+        return ordersDeepLoading && !deep ? (
+          <Card><div style={{ color: "var(--muted)", fontSize: 13 }}>Loading…</div></Card>
+        ) : !tax ? (
+          <Card><div style={{ fontSize: 13, color: "var(--muted)" }}>No tax data for this period</div></Card>
+        ) : (
+          <Card>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 20 }}>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 28, fontWeight: 700 }}>${tax.total.toFixed(2)}</span>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>total tax collected</span>
+            </div>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ borderBottom: "1px solid var(--line)" }}>
+                  {["Jurisdiction", "Amount", "% of tax"].map(h => (
+                    <th key={h} style={{ textAlign: "left", fontSize: 11, fontWeight: 700, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", paddingBottom: 8, paddingRight: 16 }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {tax.by_jurisdiction.map(j => (
+                  <tr key={j.name} style={{ borderBottom: "1px solid var(--line)" }}>
+                    <td style={{ padding: "10px 16px 10px 0", fontSize: 13 }}>{j.name}</td>
+                    <td style={{ padding: "10px 16px 10px 0", fontFamily: "var(--font-mono)", fontSize: 13, fontWeight: 600 }}>${j.amount.toFixed(2)}</td>
+                    <td style={{ padding: "10px 0", fontSize: 12, color: "var(--muted)" }}>{tax.total > 0 ? ((j.amount / tax.total) * 100).toFixed(1) : 0}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div style={{ marginTop: 12, padding: "8px 12px", background: "var(--surface-2)", borderRadius: 7, fontSize: 12, color: "var(--muted)" }}>
+              Marketplace Facilitator taxes (DoorDash/Uber Eats) are collected and remitted by the platform.
+            </div>
+          </Card>
+        );
+      })()}
+      </div>{/* end tax sub-tab */}
+
+      </div>{/* end CHANNELS TAB */}
+
+      {/* OLD orders-deep block removed — replaced by CHANNELS TAB above */}
+      {false && (() => {
         const deep = _ordersDeepCache[cacheKey]?.data;
         const platforms = deep?.platform_breakdown || [];
         const PLATFORM_COLORS = { "In Store": "#18181b", "DoorDash": "#ef4444", "Uber Eats": "#000000", "Kiosk": "#6366f1", "Toast Pickup App": "#0ea5e9" };
@@ -2780,8 +3277,6 @@ export function OwnerAnalytics({ lang, navigate, unifiedPeriod, setUnifiedPeriod
           </div>
         );
       })()}
-      {/* ── END TESTING BLOCK ── */}
-
     </div>
   );
 }
@@ -2807,6 +3302,20 @@ function loadIngCosts() {
   try { return JSON.parse(localStorage.getItem("ing_costs")) || {}; } catch { return {}; }
 }
 function saveIngCosts(c) { localStorage.setItem("ing_costs", JSON.stringify(c)); }
+
+// Direct cost per dish (flat cost per serving, bypasses ingredient tracking)
+// { "Pad Thai": 2.50, ... }
+function loadDirectCosts() {
+  try { return JSON.parse(localStorage.getItem("direct_costs_v1")) || {}; } catch { return {}; }
+}
+function saveDirectCosts(c) { localStorage.setItem("direct_costs_v1", JSON.stringify(c)); }
+
+// Dish mode: "ingredients" (default) or "direct"
+// Only non-default ("direct") entries are stored
+function loadDishModes() {
+  try { return JSON.parse(localStorage.getItem("dish_modes_v1")) || {}; } catch { return {}; }
+}
+function saveDishModes(m) { localStorage.setItem("dish_modes_v1", JSON.stringify(m)); }
 
 // Persistent dish name list — grows as new dishes are seen from Toast data
 function loadMenuDishes() {
@@ -2840,6 +3349,11 @@ export function OwnerMenu({ lang, navigate, onRecipesChange }) {
   const [editingIngIdx, setEditingIngIdx] = useState(null); // null = new, number = editing existing
   const [menuDishes, setMenuDishes] = useState(loadMenuDishes);
   const [fetchingDishes, setFetchingDishes] = useState(false);
+  const [savedMsg, setSavedMsg] = useState(null);
+  const [menuFilter, setMenuFilter] = useState("all"); // all | has_recipe | no_recipe | missing_cost
+  const [directCosts, setDirectCosts] = useState(loadDirectCosts);
+  const [dishModes, setDishModes] = useState(loadDishModes); // { "Dish": "direct" } — only non-default
+  const [showIngPool, setShowIngPool] = useState(false); // show full ingredient pool picker
 
   // On mount: merge whatever is already in _dishCache (in-memory from this session),
   // then decide what still needs fetching:
@@ -2884,20 +3398,50 @@ export function OwnerMenu({ lang, navigate, onRecipesChange }) {
     }).finally(() => setFetchingDishes(false));
   }, []);
 
-  const persistUpdate = (next) => { setRecipes(next); saveRecipes(next); onRecipesChange?.(); };
+  const persistUpdate = (next) => {
+    setRecipes(next); saveRecipes(next); onRecipesChange?.();
+    setSavedMsg("Saved ✓");
+    setTimeout(() => setSavedMsg(null), 2000);
+  };
+
+  const setDishMode = (dish, mode) => {
+    const next = { ...dishModes };
+    if (mode === "ingredients") {
+      delete next[dish];
+      // clear direct cost when switching to ingredients mode
+      const dc = { ...directCosts }; delete dc[dish]; setDirectCosts(dc); saveDirectCosts(dc);
+    } else {
+      next[dish] = mode;
+      // clear ingredient recipe when switching to direct cost mode
+      const nr = { ...recipes }; delete nr[dish]; setRecipes(nr); saveRecipes(nr); onRecipesChange?.();
+    }
+    setDishModes(next); saveDishModes(next);
+    setSavedMsg("Saved ✓"); setTimeout(() => setSavedMsg(null), 2000);
+  };
+
+  const updateDirectCost = (dish, val) => {
+    const parsed = parseFloat(val);
+    const next = { ...directCosts };
+    if (isNaN(parsed) || val === "") delete next[dish]; else next[dish] = parsed;
+    setDirectCosts(next); saveDirectCosts(next);
+    setSavedMsg("Saved ✓"); setTimeout(() => setSavedMsg(null), 2000);
+  };
 
   const selectDish = (name) => {
-    if (!recipes[name]) persistUpdate({ ...recipes, [name]: [] });
     setSelected(name);
     setEditingIngIdx(null);
     setNewIng({ name: "", qty: "", unit: "g" });
     setIngSearch("");
+    setShowIngPool(false);
   };
 
   const deleteDish = (name) => {
     const next = { ...recipes };
     delete next[name];
     persistUpdate(next);
+    // also clear direct cost + mode
+    const dc = { ...directCosts }; delete dc[name]; setDirectCosts(dc); saveDirectCosts(dc);
+    const dm = { ...dishModes }; delete dm[name]; setDishModes(dm); saveDishModes(dm);
     if (selected === name) setSelected(null);
   };
 
@@ -2963,38 +3507,129 @@ export function OwnerMenu({ lang, navigate, onRecipesChange }) {
       <div style={{ display: "grid", gridTemplateColumns: "300px 1fr", gap: 24, alignItems: "start" }}>
         {/* Left: dish list */}
         <div>
-          <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 8 }}>
-            Menu items {menuDishes.length > 0 && <span style={{ fontWeight: 400 }}>({menuDishes.length})</span>}
-            {fetchingDishes && <span style={{ fontWeight: 400, marginLeft: 6 }}>· loading…</span>}
+          {/* OLD header:
+          <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", ... }}>
+            Menu items ({menuDishes.length}) · loading…
           </div>
+          */}
+          {/* NEW: header with recipe progress summary */}
+          {(() => {
+            const configured = menuDishes.filter(n => (recipes[n] || []).length > 0).length;
+            const pct = menuDishes.length > 0 ? Math.round(configured / menuDishes.length * 100) : 0;
+            const missingCost = menuDishes.filter(n => {
+              const ings = recipes[n] || [];
+              return ings.length > 0 && ings.some(ing => ingCosts[`${ing.name}__${ing.unit}`] == null);
+            }).length;
+            return (
+              <div style={{ marginBottom: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 5 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)" }}>
+                    Menu items {menuDishes.length > 0 && `(${menuDishes.length})`}
+                    {fetchingDishes && <span style={{ fontWeight: 400, marginLeft: 6 }}>· loading…</span>}
+                  </span>
+                  <span style={{ fontSize: 11, color: configured === menuDishes.length && menuDishes.length > 0 ? "#16a34a" : "var(--muted)" }}>
+                    {configured}/{menuDishes.length} recipes
+                  </span>
+                </div>
+                {menuDishes.length > 0 && (
+                  <div style={{ height: 4, borderRadius: 2, background: "var(--line)", overflow: "hidden", marginBottom: 5 }}>
+                    <div style={{ height: "100%", width: `${pct}%`, background: pct === 100 ? "#16a34a" : "var(--fg)", borderRadius: 2, transition: "width 0.3s" }} />
+                  </div>
+                )}
+                {missingCost > 0 && (
+                  <div style={{ fontSize: 11, color: "#b45309", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, padding: "4px 8px" }}>
+                    ⚠ {missingCost} dish{missingCost !== 1 ? "es" : ""} missing ingredient costs — Stock costs won't calculate
+                  </div>
+                )}
+                {savedMsg && (
+                  <div style={{ fontSize: 11, color: "#16a34a", fontWeight: 600, marginTop: 4 }}>{savedMsg}</div>
+                )}
+              </div>
+            );
+          })()}
+          {/* Search */}
           <input
             value={search}
             onChange={e => setSearch(e.target.value)}
             placeholder="Search dishes…"
-            style={{ width: "100%", boxSizing: "border-box", marginBottom: 8, padding: "7px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
+            style={{ width: "100%", boxSizing: "border-box", marginBottom: 6, padding: "7px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
           />
+
+          {/* Filter tabs */}
+          {(() => {
+            const counts = {
+              all: menuDishes.length,
+              has_recipe: menuDishes.filter(n => (recipes[n] || []).length > 0 || directCosts[n] != null).length,
+              no_recipe: menuDishes.filter(n => (recipes[n] || []).length === 0 && directCosts[n] == null).length,
+              missing_cost: menuDishes.filter(n => {
+                if (directCosts[n] != null) return false; // direct cost = complete
+                const ings = recipes[n] || [];
+                return ings.length > 0 && ings.some(ing => ingCosts[`${ing.name}__${ing.unit}`] == null);
+              }).length,
+            };
+            const tabs = [
+              { k: "all",          label: "All",           color: null },
+              { k: "has_recipe",   label: "✓ Recipe",      color: "#16a34a" },
+              { k: "no_recipe",    label: "No recipe",     color: "var(--muted)" },
+              { k: "missing_cost", label: "⚠ Cost",        color: "#b45309" },
+            ];
+            return (
+              <div style={{ display: "flex", gap: 3, marginBottom: 8, flexWrap: "wrap" }}>
+                {tabs.map(t => (
+                  <button key={t.k} onClick={() => setMenuFilter(t.k)} style={{
+                    padding: "4px 9px", borderRadius: 6, border: "1px solid",
+                    borderColor: menuFilter === t.k ? (t.color || "var(--fg)") : "var(--line)",
+                    background: menuFilter === t.k ? "var(--surface-2)" : "transparent",
+                    color: menuFilter === t.k ? (t.color || "var(--fg)") : "var(--muted)",
+                    fontFamily: "inherit", fontSize: 11, fontWeight: menuFilter === t.k ? 700 : 400,
+                    cursor: "pointer",
+                  }}>
+                    {t.label} <span style={{ fontFamily: "var(--font-mono)", opacity: 0.7 }}>{counts[t.k]}</span>
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
+
           {menuDishes.length === 0 && !fetchingDishes && (
             <div style={{ fontSize: 12, color: "var(--muted)", padding: "8px 0" }}>No dish data yet — fetching…</div>
           )}
-          <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: 560, overflowY: "auto" }}>
-            {menuDishes.filter(n => !search || n.toLowerCase().includes(search.toLowerCase())).map(name => {
-              const hasRecipe = (recipes[name] || []).length > 0;
-              const isSelected = selected === name;
-              return (
-                <div key={name} style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <button
-                    onClick={() => selectDish(name)}
-                    style={{ flex: 1, textAlign: "left", padding: "7px 10px", borderRadius: 7, border: `1px solid ${isSelected ? "var(--fg)" : "var(--line)"}`, background: isSelected ? "var(--fg)" : "var(--surface)", color: isSelected ? "var(--bg)" : "var(--fg)", fontFamily: "inherit", fontSize: 12, fontWeight: isSelected ? 600 : 400, cursor: "pointer", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                  >
-                    {name}
-                    {hasRecipe && <span style={{ marginLeft: 6, fontSize: 10, opacity: 0.65 }}>({recipes[name].length})</span>}
-                  </button>
-                  {recipes[name] && (
-                    <button onClick={() => deleteDish(name)} title="Clear recipe" style={{ flexShrink: 0, width: 24, height: 24, borderRadius: 6, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>×</button>
-                  )}
-                </div>
-              );
-            })}
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: "calc(100vh - 380px)", minHeight: 300, overflowY: "auto" }}>
+            {menuDishes
+              .filter(n => !search || n.toLowerCase().includes(search.toLowerCase()))
+              .filter(n => {
+                const ings = recipes[n] || [];
+                const hasDirect = directCosts[n] != null;
+                if (menuFilter === "has_recipe")   return ings.length > 0 || hasDirect;
+                if (menuFilter === "no_recipe")    return ings.length === 0 && !hasDirect;
+                if (menuFilter === "missing_cost") return !hasDirect && ings.length > 0 && ings.some(ing => ingCosts[`${ing.name}__${ing.unit}`] == null);
+                return true;
+              })
+              .map(name => {
+                const ings = recipes[name] || [];
+                const hasDirect = directCosts[name] != null;
+                const hasRecipe = ings.length > 0;
+                const configured = hasRecipe || hasDirect;
+                const allCosts = hasDirect || (hasRecipe && ings.every(ing => ingCosts[`${ing.name}__${ing.unit}`] != null));
+                const missingCost = configured && !allCosts;
+                const isSelected = selected === name;
+                return (
+                  <div key={name} style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <button
+                      onClick={() => selectDish(name)}
+                      style={{ flex: 1, textAlign: "left", padding: "7px 10px", borderRadius: 7, border: `1px solid ${isSelected ? "var(--fg)" : "var(--line)"}`, background: isSelected ? "var(--surface-2)" : "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, fontWeight: isSelected ? 700 : 400, cursor: "pointer", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", boxShadow: isSelected ? "inset 3px 0 0 var(--fg)" : "none", display: "flex", alignItems: "center", gap: 6 }}
+                    >
+                      <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name}</span>
+                      {configured && allCosts  && <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 700, padding: "1px 5px", borderRadius: 4, background: "#f0fdf4", color: "#16a34a", border: "1px solid #bbf7d0" }}>{hasDirect ? "$✓" : "✓"}</span>}
+                      {missingCost             && <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 700, padding: "1px 5px", borderRadius: 4, background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a" }}>$?</span>}
+                      {!configured             && <span style={{ flexShrink: 0, fontSize: 9, color: "var(--muted)", opacity: 0.5 }}>—</span>}
+                    </button>
+                    {configured && (
+                      <button onClick={() => deleteDish(name)} title="Clear recipe" style={{ flexShrink: 0, width: 24, height: 24, borderRadius: 6, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>×</button>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         </div>
 
@@ -3003,102 +3638,186 @@ export function OwnerMenu({ lang, navigate, onRecipesChange }) {
           {!selected ? (
             <Card>
               <div style={{ padding: "48px 20px", textAlign: "center", color: "var(--muted)", fontSize: 13 }}>
-                Select a menu item on the left to add ingredients
+                Select a menu item on the left to configure its cost
               </div>
             </Card>
-          ) : (
-            <div>
-              <div style={{ fontSize: 17, fontWeight: 600, marginBottom: 16 }}>{selected}</div>
+          ) : (() => {
+            const mode = dishModes[selected] || "ingredients";
+            const poolAll = loadIngPool(); // all ingredients ever entered across all dishes
+            // ingredients already used in OTHER dishes (for quick-pick)
+            const usedElsewhere = [...new Set(
+              Object.entries(recipes)
+                .filter(([dish]) => dish !== selected)
+                .flatMap(([, ings]) => ings.map(i => i.name))
+            )].sort();
+            const poolFiltered = ingSearch
+              ? poolAll.filter(n => n.toLowerCase().includes(ingSearch.toLowerCase()) && n !== ingSearch)
+              : poolAll;
 
-              {/* Ingredient list */}
-              <Card padded={false} style={{ marginBottom: 16 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 100px 28px", padding: "8px 16px", borderBottom: "1px solid var(--line)", fontSize: 11, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", gap: 8 }}>
-                  <div>Ingredient</div><div>Qty / dish</div><div>Unit</div><div>Cost / unit</div><div />
+            return (
+              <div>
+                {/* Dish title + mode toggle */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+                  <div style={{ fontSize: 17, fontWeight: 600 }}>{selected}</div>
+                  <div style={{ display: "flex", gap: 3, padding: 3, background: "var(--surface-2)", borderRadius: 8, border: "1px solid var(--line)" }}>
+                    {[
+                      { k: "ingredients", label: "By Ingredients" },
+                      { k: "direct",      label: "Direct Cost" },
+                    ].map(m => (
+                      <button key={m.k} onClick={() => setDishMode(selected, m.k)} style={{
+                        padding: "5px 12px", borderRadius: 6, border: 0, fontFamily: "inherit", fontSize: 12,
+                        fontWeight: mode === m.k ? 700 : 400, cursor: "pointer",
+                        background: mode === m.k ? "var(--surface)" : "transparent",
+                        color: mode === m.k ? "var(--fg)" : "var(--muted)",
+                        boxShadow: mode === m.k ? "0 1px 3px rgba(0,0,0,0.1)" : "none",
+                      }}>{m.label}</button>
+                    ))}
+                  </div>
                 </div>
-                {selectedIngredients.length === 0 ? (
-                  <div style={{ padding: "20px 16px", color: "var(--muted)", fontSize: 13 }}>No ingredients yet — add below</div>
-                ) : selectedIngredients.map((ing, idx) => {
-                  const costKey = `${ing.name}__${ing.unit}`;
-                  const cost = ingCosts[costKey];
-                  const isEditing = editingIngIdx === idx;
-                  return (
-                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 100px 28px", padding: "10px 16px", borderBottom: idx < selectedIngredients.length - 1 ? "1px solid var(--line)" : "none", alignItems: "center", gap: 8, background: isEditing ? "var(--surface-2)" : "transparent" }}>
-                      <span style={{ fontSize: 13, fontWeight: 500 }}>{ing.name}</span>
-                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{ing.qty}</span>
-                      <span style={{ fontSize: 12, color: "var(--muted)" }}>{ing.unit}</span>
+
+                {/* ── DIRECT COST MODE ── */}
+                {mode === "direct" && (
+                  <Card>
+                    <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Cost per serving</div>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14 }}>Enter the total ingredient cost to make one serving of this dish.</div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                       <div style={{ position: "relative" }}>
-                        <span style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", fontSize: 11, color: "var(--muted)" }}>$</span>
+                        <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", fontSize: 14, color: "var(--muted)" }}>$</span>
                         <input
-                          type="number" min="0" step="0.001"
-                          value={cost ?? ""}
-                          onChange={e => updateCost(ing.name, ing.unit, e.target.value)}
+                          type="number" min="0" step="0.01"
+                          value={directCosts[selected] ?? ""}
+                          onChange={e => updateDirectCost(selected, e.target.value)}
                           placeholder="0.00"
-                          style={{ width: "100%", boxSizing: "border-box", paddingLeft: 18, paddingRight: 4, paddingTop: 4, paddingBottom: 4, borderRadius: 6, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "var(--font-mono)", fontSize: 12, outline: "none" }}
+                          style={{ paddingLeft: 24, paddingRight: 12, paddingTop: 10, paddingBottom: 10, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "var(--font-mono)", fontSize: 16, fontWeight: 600, outline: "none", width: 140 }}
                         />
                       </div>
-                      <div style={{ display: "flex", gap: 4 }}>
-                        <button onClick={() => startEdit(idx)} title="Edit" style={{ width: 24, height: 24, borderRadius: 5, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 11, display: "flex", alignItems: "center", justifyContent: "center" }}>✎</button>
-                        <button onClick={() => deleteIngredient(selected, idx)} title="Delete" style={{ width: 24, height: 24, borderRadius: 5, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>×</button>
+                      <span style={{ fontSize: 12, color: "var(--muted)" }}>per serving</span>
+                      {directCosts[selected] > 0 && (
+                        <span style={{ fontSize: 11, color: "#16a34a", fontWeight: 600 }}>✓ saved</span>
+                      )}
+                    </div>
+                  </Card>
+                )}
+
+                {/* ── BY INGREDIENTS MODE ── */}
+                {mode === "ingredients" && (
+                  <div>
+                    {/* Ingredient list */}
+                    <Card padded={false} style={{ marginBottom: 16 }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 100px 56px", padding: "8px 16px", borderBottom: "1px solid var(--line)", fontSize: 11, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", gap: 8 }}>
+                        <div>Ingredient</div><div>Qty / dish</div><div>Unit</div><div>Cost / unit</div><div />
+                      </div>
+                      {selectedIngredients.length === 0 ? (
+                        <div style={{ padding: "20px 16px", color: "var(--muted)", fontSize: 13 }}>No ingredients yet — add below</div>
+                      ) : selectedIngredients.map((ing, idx) => {
+                        const costKey = `${ing.name}__${ing.unit}`;
+                        const cost = ingCosts[costKey];
+                        const isEditing = editingIngIdx === idx;
+                        return (
+                          <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 100px 56px", padding: "10px 16px", borderBottom: idx < selectedIngredients.length - 1 ? "1px solid var(--line)" : "none", alignItems: "center", gap: 8, background: isEditing ? "var(--surface-2)" : "transparent" }}>
+                            <span style={{ fontSize: 13, fontWeight: 500 }}>{ing.name}</span>
+                            <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{ing.qty}</span>
+                            <span style={{ fontSize: 12, color: "var(--muted)" }}>{ing.unit}</span>
+                            <div style={{ position: "relative" }}>
+                              <span style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", fontSize: 11, color: "var(--muted)" }}>$</span>
+                              <input
+                                type="number" min="0" step="0.001"
+                                value={cost ?? ""}
+                                onChange={e => updateCost(ing.name, ing.unit, e.target.value)}
+                                placeholder="0.00"
+                                style={{ width: "100%", boxSizing: "border-box", paddingLeft: 18, paddingRight: 4, paddingTop: 4, paddingBottom: 4, borderRadius: 6, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "var(--font-mono)", fontSize: 12, outline: "none" }}
+                              />
+                            </div>
+                            <div style={{ display: "flex", gap: 4 }}>
+                              <button onClick={() => startEdit(idx)} title="Edit" style={{ width: 24, height: 24, borderRadius: 5, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 11, display: "flex", alignItems: "center", justifyContent: "center" }}>✎</button>
+                              <button onClick={() => deleteIngredient(selected, idx)} title="Delete" style={{ width: 24, height: 24, borderRadius: 5, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", cursor: "pointer", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>×</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </Card>
+
+                    {/* Add / edit ingredient form */}
+                    <div style={{ background: "var(--surface-2)", border: "1px solid var(--line)", borderRadius: 10, padding: 16 }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 10 }}>
+                        {editingIngIdx != null ? `Editing: ${recipes[selected]?.[editingIngIdx]?.name}` : "Add ingredient"}
+                      </div>
+
+                      {/* Ingredient pool quick-pick (ingredients used in other dishes) */}
+                      {editingIngIdx == null && usedElsewhere.length > 0 && (
+                        <div style={{ marginBottom: 10 }}>
+                          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>
+                            Used in other dishes — click to pick:
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                            {usedElsewhere
+                              .filter(n => !(recipes[selected] || []).some(i => i.name === n)) // hide already added
+                              .map(n => (
+                                <button key={n} onClick={() => { setIngSearch(n); setNewIng(v => ({ ...v, name: n })); }}
+                                  style={{
+                                    padding: "3px 10px", borderRadius: 20, border: "1px solid var(--line)",
+                                    background: ingSearch === n ? "var(--fg)" : "var(--surface)",
+                                    color: ingSearch === n ? "var(--bg)" : "var(--fg)",
+                                    fontFamily: "inherit", fontSize: 11, cursor: "pointer",
+                                  }}
+                                >{n}</button>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+                        {/* Ingredient name with autocomplete */}
+                        <div style={{ position: "relative", flex: 2, minWidth: 160 }}>
+                          <input
+                            value={ingSearch}
+                            onChange={e => { setIngSearch(e.target.value); setNewIng(v => ({ ...v, name: e.target.value })); setShowIngSuggestions(true); }}
+                            onFocus={() => setShowIngSuggestions(true)}
+                            onBlur={() => setTimeout(() => setShowIngSuggestions(false), 150)}
+                            onKeyDown={e => e.key === "Enter" && addIngredient()}
+                            placeholder="Ingredient name"
+                            style={{ width: "100%", boxSizing: "border-box", padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
+                          />
+                          {showIngSuggestions && poolFiltered.length > 0 && (
+                            <div style={{ position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 10, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 8, boxShadow: "0 4px 12px rgba(0,0,0,0.1)", maxHeight: 160, overflowY: "auto" }}>
+                              {poolFiltered.map(s => (
+                                <div key={s} onClick={() => { setIngSearch(s); setNewIng(v => ({ ...v, name: s })); setShowIngSuggestions(false); }}
+                                  style={{ padding: "8px 12px", fontSize: 12, cursor: "pointer", borderBottom: "1px solid var(--line)" }}
+                                  onMouseEnter={e => e.currentTarget.style.background = "var(--surface-2)"}
+                                  onMouseLeave={e => e.currentTarget.style.background = "transparent"}
+                                >{s}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <input
+                          value={newIng.qty}
+                          onChange={e => setNewIng(v => ({ ...v, qty: e.target.value }))}
+                          onKeyDown={e => e.key === "Enter" && addIngredient()}
+                          placeholder="Qty"
+                          type="number" min="0"
+                          style={{ width: 72, padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
+                        />
+                        <select
+                          value={newIng.unit}
+                          onChange={e => setNewIng(v => ({ ...v, unit: e.target.value }))}
+                          style={{ padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
+                        >
+                          {UNITS.map(u => <option key={u} value={u}>{u}</option>)}
+                        </select>
+                        <button onClick={addIngredient} style={{ padding: "8px 16px", borderRadius: 7, border: 0, background: "var(--fg)", color: "var(--bg)", fontFamily: "inherit", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                          {editingIngIdx != null ? "Save" : "Add"}
+                        </button>
+                        {editingIngIdx != null && (
+                          <button onClick={() => { setEditingIngIdx(null); setIngSearch(""); setNewIng({ name: "", qty: "", unit: "g" }); }} style={{ padding: "8px 12px", borderRadius: 7, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", fontFamily: "inherit", fontSize: 12, cursor: "pointer" }}>Cancel</button>
+                        )}
                       </div>
                     </div>
-                  );
-                })}
-              </Card>
-
-              {/* Add / edit ingredient form */}
-              <div style={{ background: "var(--surface-2)", border: "1px solid var(--line)", borderRadius: 10, padding: 16 }}>
-                <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 10 }}>
-                  {editingIngIdx != null ? `Editing: ${recipes[selected][editingIngIdx]?.name}` : "Add ingredient"}
-                </div>
-                <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-                  {/* Ingredient name with autocomplete */}
-                  <div style={{ position: "relative", flex: 2, minWidth: 160 }}>
-                    <input
-                      value={ingSearch}
-                      onChange={e => { setIngSearch(e.target.value); setNewIng(v => ({ ...v, name: e.target.value })); setShowIngSuggestions(true); }}
-                      onFocus={() => setShowIngSuggestions(true)}
-                      onBlur={() => setTimeout(() => setShowIngSuggestions(false), 150)}
-                      onKeyDown={e => e.key === "Enter" && addIngredient()}
-                      placeholder="Ingredient name"
-                      style={{ width: "100%", boxSizing: "border-box", padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
-                    />
-                    {showIngSuggestions && filteredSuggestions.length > 0 && (
-                      <div style={{ position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 10, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 8, boxShadow: "0 4px 12px rgba(0,0,0,0.1)", maxHeight: 160, overflowY: "auto" }}>
-                        {filteredSuggestions.map(s => (
-                          <div key={s} onClick={() => { setIngSearch(s); setNewIng(v => ({ ...v, name: s })); setShowIngSuggestions(false); }}
-                            style={{ padding: "8px 12px", fontSize: 12, cursor: "pointer", borderBottom: "1px solid var(--line)" }}
-                            onMouseEnter={e => e.currentTarget.style.background = "var(--surface-2)"}
-                            onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-                          >{s}</div>
-                        ))}
-                      </div>
-                    )}
                   </div>
-                  <input
-                    value={newIng.qty}
-                    onChange={e => setNewIng(v => ({ ...v, qty: e.target.value }))}
-                    onKeyDown={e => e.key === "Enter" && addIngredient()}
-                    placeholder="Qty"
-                    type="number" min="0"
-                    style={{ width: 72, padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
-                  />
-                  <select
-                    value={newIng.unit}
-                    onChange={e => setNewIng(v => ({ ...v, unit: e.target.value }))}
-                    style={{ padding: "8px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
-                  >
-                    {UNITS.map(u => <option key={u} value={u}>{u}</option>)}
-                  </select>
-                  <button onClick={addIngredient} style={{ padding: "8px 16px", borderRadius: 7, border: 0, background: "var(--fg)", color: "var(--bg)", fontFamily: "inherit", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                    {editingIngIdx != null ? "Save" : "Add"}
-                  </button>
-                  {editingIngIdx != null && (
-                    <button onClick={() => { setEditingIngIdx(null); setIngSearch(""); setNewIng({ name: "", qty: "", unit: "g" }); }} style={{ padding: "8px 12px", borderRadius: 7, border: "1px solid var(--line)", background: "transparent", color: "var(--muted)", fontFamily: "inherit", fontSize: 12, cursor: "pointer" }}>Cancel</button>
-                  )}
-                </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       </div>
     </div>
@@ -3129,6 +3848,9 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
   const ingCosts = loadIngCosts();
   const [loading, setLoading] = useState(false);
   const [, rerender] = useState(0);
+  const [ingSearch, setIngSearch] = useState("");
+  const [dishPage, setDishPage] = useState(0); // 0 = first page
+  const DISHES_PER_PAGE = 20;
 
   const fetchPeriod = useCallback((p, force = false) => {
     const key = _cacheKey(p);
@@ -3153,16 +3875,26 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
   const totalCost = rows.reduce((s, r) => s + (r.cost ?? 0), 0);
   const hasCosts = rows.some(r => r.cost != null);
 
-  // Cost per dish
-  const dishCosts = Object.entries(recipes).map(([dish, ings]) => {
-    const cost = ings.reduce((s, ing) => {
-      const key = `${ing.name}__${ing.unit}`;
-      const c = ingCosts[key];
-      return s + (c != null ? c * ing.qty : 0);
-    }, 0);
-    const hasCost = ings.some(ing => ingCosts[`${ing.name}__${ing.unit}`] != null);
-    return { dish, cost, hasCost };
-  }).filter(d => d.hasCost).sort((a, b) => b.cost - a.cost);
+  // Cost per dish — merges ingredient-based cost AND direct cost entries
+  const _directCosts = loadDirectCosts();
+  const dishCosts = (() => {
+    const fromIngredients = Object.entries(recipes).map(([dish, ings]) => {
+      // If dish has a direct cost override, use that
+      if (_directCosts[dish] != null) return { dish, cost: _directCosts[dish], hasCost: true, mode: "direct" };
+      const cost = ings.reduce((s, ing) => {
+        const key = `${ing.name}__${ing.unit}`;
+        const c = ingCosts[key];
+        return s + (c != null ? c * ing.qty : 0);
+      }, 0);
+      const hasCost = ings.some(ing => ingCosts[`${ing.name}__${ing.unit}`] != null);
+      return { dish, cost, hasCost, mode: "ingredients" };
+    });
+    // Also include dishes with direct costs that have no recipe entries
+    const directOnly = Object.entries(_directCosts)
+      .filter(([dish]) => !recipes[dish])
+      .map(([dish, cost]) => ({ dish, cost, hasCost: true, mode: "direct" }));
+    return [...fromIngredients, ...directOnly].filter(d => d.hasCost).sort((a, b) => b.cost - a.cost);
+  })();
 
   if (recipeDishCount === 0) {
     return (
@@ -3181,16 +3913,38 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
 
   return (
     <div style={{ padding: "32px 40px 80px", maxWidth: 1280, margin: "0 auto" }}>
-      <PageHeader
-        title="Ingredient Usage"
-        sub="Computed from Toast sales data × your recipes — no extra fetches needed"
-        right={<RefreshBtn loading={loading} fetchedAt={_dishCache[stockCacheKey]?.fetchedAt} onClick={() => { if (!_isCompletedPastDay(period)) delete _dishCache[stockCacheKey]; fetchPeriod(period, true); }} />}
-      />
+      {/* OLD: sub without period context */}
+      {/* <PageHeader title="Ingredient Usage" sub="Computed from Toast sales data × your recipes — no extra fetches needed" right={...} /> */}
+      {(() => {
+        const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        const periodLabel = period === "today" ? "Today" : period === "yesterday" ? "Yesterday"
+          : /^\d{4}-\d{2}$/.test(period) ? (() => { const [yr, mo] = period.split("-").map(Number); return `${MONTH_NAMES[mo-1]} ${yr}`; })()
+          : /^\d{4}$/.test(period) ? period : period;
+        return (
+          <PageHeader
+            title="Ingredient Usage"
+            sub={`Period: ${periodLabel} · Dish sales × recipes · no extra API call`}
+            right={<RefreshBtn loading={loading} fetchedAt={_dishCache[stockCacheKey]?.fetchedAt} onClick={() => { if (!_isCompletedPastDay(period)) delete _dishCache[stockCacheKey]; fetchPeriod(period, true); }} />}
+          />
+        );
+      })()}
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 24, marginBottom: 32 }}>
         {/* Usage table */}
         <div>
-          <SectionTitle sub="Dishes sold × ingredients per dish" style={{ marginBottom: 12 }}>Ingredient totals</SectionTitle>
+          {/* OLD: <SectionTitle sub="Dishes sold × ingredients per dish">Ingredient totals</SectionTitle> */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <SectionTitle sub="Dishes sold × ingredients per dish">Ingredient totals</SectionTitle>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>{rows.length} ingredient{rows.length !== 1 ? "s" : ""}</span>
+          </div>
+          {/* Search for ingredients */}
+          {rows.length > 6 && (
+            <input
+              value={ingSearch} onChange={e => setIngSearch(e.target.value)}
+              placeholder="Filter ingredients…"
+              style={{ width: "100%", boxSizing: "border-box", marginBottom: 8, padding: "6px 10px", borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--fg)", fontFamily: "inherit", fontSize: 12, outline: "none" }}
+            />
+          )}
           <Card padded={false}>
             {loading && rows.length === 0 ? (
               <div style={{ padding: "32px 20px", color: "var(--muted)", fontSize: 13 }}>Loading…</div>
@@ -3203,8 +3957,8 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 80px", padding: "8px 16px", borderBottom: "1px solid var(--line)", fontSize: 11, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", gap: 8 }}>
                   <div>Ingredient</div><div>Used</div><div>Unit</div><div>Cost</div>
                 </div>
-                {rows.map((row, i) => (
-                  <div key={row.name + row.unit} style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 80px", padding: "10px 16px", borderBottom: i < rows.length - 1 ? "1px solid var(--line)" : "none", alignItems: "center", gap: 8, fontSize: 13 }}>
+                {rows.filter(r => !ingSearch || r.name.toLowerCase().includes(ingSearch.toLowerCase())).map((row, i, arr) => (
+                  <div key={row.name + row.unit} style={{ display: "grid", gridTemplateColumns: "1fr 80px 60px 80px", padding: "10px 16px", borderBottom: i < arr.length - 1 ? "1px solid var(--line)" : "none", alignItems: "center", gap: 8, fontSize: 13 }}>
                     <div style={{ fontWeight: 500 }}>{row.name}</div>
                     <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>{Math.round(row.qty * 10) / 10}</div>
                     <div style={{ color: "var(--muted)", fontSize: 12 }}>{row.unit}</div>
@@ -3213,10 +3967,15 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
                     </div>
                   </div>
                 ))}
-                {hasCosts && (
+                {hasCosts && !ingSearch && (
                   <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 16px", borderTop: "2px solid var(--line)", fontSize: 13, fontWeight: 600 }}>
                     <span>Total ingredient cost</span>
                     <span style={{ fontFamily: "var(--font-mono)" }}>{fmt$(totalCost)}</span>
+                  </div>
+                )}
+                {ingSearch && (
+                  <div style={{ padding: "6px 16px", fontSize: 11, color: "var(--muted)", borderTop: "1px solid var(--line)" }}>
+                    {rows.filter(r => r.name.toLowerCase().includes(ingSearch.toLowerCase())).length} of {rows.length} shown
                   </div>
                 )}
               </>
@@ -3245,56 +4004,78 @@ export function OwnerStock({ lang, navigate, period, setPeriod }) {
       </div>
 
       {/* Dish sales breakdown */}
-      {topDishes.length > 0 && (
-        <div>
-          <SectionTitle sub="From Toast cache — no new API call">Dish sales this period</SectionTitle>
-          <Card padded={false} style={{ marginTop: 12 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "8px 16px", borderBottom: "1px solid var(--line)", fontSize: 11, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", gap: 8 }}>
-              <div>Dish</div><div>Sold</div><div>Revenue</div><div>Total Cost</div><div>Recipe</div>
+      {topDishes.length > 0 && (() => {
+        const totalPages = Math.ceil(topDishes.length / DISHES_PER_PAGE);
+        const page = Math.min(dishPage, totalPages - 1);
+        const pageDishes = topDishes.slice(page * DISHES_PER_PAGE, (page + 1) * DISHES_PER_PAGE);
+        const totalRev = topDishes.reduce((s, d) => s + d.revenue, 0);
+        const totalCostAll = topDishes.reduce((s, d) => {
+          const cps = dishCosts.find(x => x.dish === d.name)?.cost ?? null;
+          return cps != null ? s + cps * d.qty : s;
+        }, 0);
+        const hasCosts = topDishes.some(d => dishCosts.find(x => x.dish === d.name)?.cost != null);
+        return (
+          <div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+              <SectionTitle sub="From Toast cache — no new API call">Dish sales this period</SectionTitle>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                {topDishes.length} dishes · page {page + 1}/{totalPages}
+              </span>
             </div>
-            {topDishes.slice(0, 15).map((dish, i) => {
-              const hasRecipe = (recipes[dish.name] || []).length > 0;
-              const costPerServing = dishCosts.find(d => d.dish === dish.name)?.cost ?? null;
-              const totalCost = costPerServing != null ? costPerServing * dish.qty : null;
-              return (
-                <div key={dish.name} style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "10px 16px", borderBottom: "1px solid var(--line)", alignItems: "center", gap: 8, fontSize: 13 }}>
-                  <div style={{ fontWeight: 500 }}>{dish.name}</div>
-                  <div style={{ fontFamily: "var(--font-mono)" }}>×{dish.qty}</div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{fmt$(dish.revenue)}</div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: totalCost != null ? "var(--fg)" : "var(--muted)" }}>
-                    {totalCost != null ? fmt$(totalCost) : "—"}
+            <Card padded={false}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "8px 16px", borderBottom: "1px solid var(--line)", fontSize: 11, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em", gap: 8 }}>
+                <div>Dish</div><div>Sold</div><div>Revenue</div><div>Total Cost</div><div>Recipe</div>
+              </div>
+              {pageDishes.map((dish) => {
+                const hasRecipe = (recipes[dish.name] || []).length > 0 || loadDirectCosts()[dish.name] != null;
+                const costPerServing = dishCosts.find(d => d.dish === dish.name)?.cost ?? null;
+                const totalCost = costPerServing != null ? costPerServing * dish.qty : null;
+                return (
+                  <div key={dish.name} style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "10px 16px", borderBottom: "1px solid var(--line)", alignItems: "center", gap: 8, fontSize: 13 }}>
+                    <div style={{ fontWeight: 500 }}>{dish.name}</div>
+                    <div style={{ fontFamily: "var(--font-mono)" }}>×{dish.qty}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{fmt$(dish.revenue)}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: totalCost != null ? "var(--fg)" : "var(--muted)" }}>
+                      {totalCost != null ? fmt$(totalCost) : "—"}
+                    </div>
+                    <div>
+                      {hasRecipe
+                        ? <span style={{ fontSize: 11, color: "#16a34a", fontWeight: 600 }}>✓ set</span>
+                        : <button onClick={() => navigate("owner", "menu")} style={{ fontSize: 11, color: "var(--muted)", background: "transparent", border: "1px solid var(--line)", borderRadius: 5, padding: "2px 8px", cursor: "pointer", fontFamily: "inherit" }}>add →</button>}
+                    </div>
                   </div>
-                  <div>
-                    {hasRecipe
-                      ? <span style={{ fontSize: 11, color: "#16a34a", fontWeight: 600 }}>✓ set</span>
-                      : <button onClick={() => navigate("owner", "menu")} style={{ fontSize: 11, color: "var(--muted)", background: "transparent", border: "1px solid var(--line)", borderRadius: 5, padding: "2px 8px", cursor: "pointer", fontFamily: "inherit" }}>add →</button>}
-                  </div>
-                </div>
-              );
-            })}
-            {(() => {
-              const shownDishes = topDishes.slice(0, 15);
-              const totalRev = shownDishes.reduce((s, d) => s + d.revenue, 0);
-              const totalCostAll = shownDishes.reduce((s, d) => {
-                const cps = dishCosts.find(x => x.dish === d.name)?.cost ?? null;
-                return cps != null ? s + cps * d.qty : s;
-              }, 0);
-              const hasCosts = shownDishes.some(d => dishCosts.find(x => x.dish === d.name)?.cost != null);
-              return (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "10px 16px", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, background: "var(--bg-subtle, rgba(0,0,0,0.03))", borderTop: "2px solid var(--line)" }}>
-                  <div>Total</div>
-                  <div />
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{fmt$(totalRev)}</div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: hasCosts ? "var(--fg)" : "var(--muted)" }}>
-                    {hasCosts ? fmt$(totalCostAll) : "—"}
-                  </div>
-                  <div />
-                </div>
-              );
-            })()}
-          </Card>
-        </div>
-      )}
+                );
+              })}
+              {/* Total row (all dishes, not just page) */}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 60px 80px 90px 80px", padding: "10px 16px", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, background: "var(--surface-2)", borderTop: "2px solid var(--line)" }}>
+                <div>All {topDishes.length} dishes</div>
+                <div />
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{fmt$(totalRev)}</div>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: hasCosts ? "var(--fg)" : "var(--muted)" }}>{hasCosts ? fmt$(totalCostAll) : "—"}</div>
+                <div />
+              </div>
+            </Card>
+            {/* Pagination */}
+            {totalPages > 1 && (
+              <div style={{ display: "flex", gap: 6, justifyContent: "center", marginTop: 12, alignItems: "center" }}>
+                <button onClick={() => setDishPage(p => Math.max(0, p - 1))} disabled={page === 0}
+                  style={{ padding: "5px 12px", borderRadius: 7, border: "1px solid var(--line)", background: page === 0 ? "var(--surface-2)" : "var(--surface)", color: page === 0 ? "var(--muted)" : "var(--fg)", cursor: page === 0 ? "default" : "pointer", fontFamily: "inherit", fontSize: 12 }}>← Prev</button>
+                {Array.from({ length: totalPages }, (_, i) => (
+                  <button key={i} onClick={() => setDishPage(i)} style={{
+                    width: 30, height: 30, borderRadius: 7, border: "1px solid",
+                    borderColor: page === i ? "var(--fg)" : "var(--line)",
+                    background: page === i ? "var(--fg)" : "var(--surface)",
+                    color: page === i ? "var(--bg)" : "var(--fg)",
+                    cursor: "pointer", fontFamily: "inherit", fontSize: 12, fontWeight: page === i ? 700 : 400,
+                  }}>{i + 1}</button>
+                ))}
+                <button onClick={() => setDishPage(p => Math.min(totalPages - 1, p + 1))} disabled={page === totalPages - 1}
+                  style={{ padding: "5px 12px", borderRadius: 7, border: "1px solid var(--line)", background: page === totalPages - 1 ? "var(--surface-2)" : "var(--surface)", color: page === totalPages - 1 ? "var(--muted)" : "var(--fg)", cursor: page === totalPages - 1 ? "default" : "pointer", fontFamily: "inherit", fontSize: 12 }}>Next →</button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

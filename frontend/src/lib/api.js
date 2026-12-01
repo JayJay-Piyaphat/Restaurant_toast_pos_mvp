@@ -14,7 +14,10 @@ async function get(path) {
     window.dispatchEvent(new Event("auth:logout"));
     throw new Error("401");
   }
-  if (!r.ok) throw new Error(`API ${r.status}: ${path}`);
+  if (!r.ok) {
+    window.dispatchEvent(new CustomEvent("api:error", { detail: { status: r.status, path } }));
+    throw new Error(`API ${r.status}: ${path}`);
+  }
   return r.json();
 }
 

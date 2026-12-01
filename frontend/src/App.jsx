@@ -91,7 +91,8 @@ function TopNav({ lang, role, screen, navigate, isWorker, isSitemap, user, onLog
 export default function App() {
   const [lang, setLang] = useState("en");
   const [dark, setDark] = useState(false);
-  const [globalPeriod, setGlobalPeriod] = useState("today");
+  const [globalPeriod, setGlobalPeriod] = useState(() => localStorage.getItem("mise_period") || "today");
+  const setPeriodAndStore = (p) => { localStorage.setItem("mise_period", p); setGlobalPeriod(p); };
   const [requests, setRequests] = useState(REQUESTS);
   const [myRequests, setMyRequests] = useState(MY_REQUESTS);
   const [toastMsg, setToastMsg] = useState(null);
@@ -121,6 +122,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let lastErr = 0;
+    const handler = () => {
+      const now = Date.now();
+      if (now - lastErr < 5000) return; // debounce — one toast per 5s burst
+      lastErr = now;
+      setToastMsg("Could not reach server — check your connection.");
+    };
+    window.addEventListener("api:error", handler);
+    return () => window.removeEventListener("api:error", handler);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     document.documentElement.lang = lang;
   }, [dark, lang]);
@@ -138,12 +151,12 @@ export default function App() {
   const renderScreen = () => {
     if (isSitemap) return <SiteMap lang={lang} navigate={navigate} />;
     if (route.role === "owner") {
-      if (route.screen === "dashboard") return <OwnerDashboard lang={lang} navigate={navigate} requests={requests} period={globalPeriod} setPeriod={setGlobalPeriod} />;
-      if (route.screen === "analytics") return <OwnerAnalytics lang={lang} navigate={navigate} unifiedPeriod={globalPeriod} setUnifiedPeriod={setGlobalPeriod} />;
+      if (route.screen === "dashboard") return <OwnerDashboard lang={lang} navigate={navigate} requests={requests} period={globalPeriod} setPeriod={setPeriodAndStore} />;
+      if (route.screen === "analytics") return <OwnerAnalytics lang={lang} navigate={navigate} unifiedPeriod={globalPeriod} setUnifiedPeriod={setPeriodAndStore} />;
       if (route.screen === "requests")   return <OwnerRequests        lang={lang} navigate={navigate} requests={requests} setRequests={setRequests} toast={toast} />;
       if (route.screen === "restaurant") return <OwnerRestaurantDetail lang={lang} navigate={navigate} requests={requests} setRequests={setRequests} toast={toast} params={route.params} />;
       if (route.screen === "menu")       return <OwnerMenu lang={lang} navigate={navigate} onRecipesChange={() => setRecipesExist(hasRecipes())} />;
-      if (route.screen === "stock")      return <OwnerStock lang={lang} navigate={navigate} period={globalPeriod} setPeriod={setGlobalPeriod} />;
+      if (route.screen === "stock")      return <OwnerStock lang={lang} navigate={navigate} period={globalPeriod} setPeriod={setPeriodAndStore} />;
     }
     if (route.role === "worker") {
       if (route.screen === "home")       return <WorkerHome       lang={lang} navigate={navigate} myRequests={myRequests} />;
@@ -179,7 +192,7 @@ export default function App() {
               <span style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)" }}>Period</span>
               <select
                 value={globalPeriod}
-                onChange={e => setGlobalPeriod(e.target.value)}
+                onChange={e => setPeriodAndStore(e.target.value)}
                 style={{ border: "1px solid var(--line)", background: "var(--surface-2)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 600, color: "var(--fg)" }}
               >
                 <option value="today">Today</option>

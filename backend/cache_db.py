@@ -28,6 +28,9 @@ def _connect():
 
 def _init_db():
     conn = _connect()
+    # WAL mode allows concurrent reads while a write is in progress
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS daily_revenue (
             restaurant            TEXT NOT NULL,
@@ -76,6 +79,14 @@ def _init_db():
             run_date     TEXT NOT NULL,   -- YYYY-MM-DD: calendar date this nightly run covered
             completed_at TEXT NOT NULL,   -- UTC ISO timestamp when it finished
             PRIMARY KEY (restaurant, run_date)
+        );
+
+        CREATE TABLE IF NOT EXISTS cached_orders (
+            restaurant  TEXT NOT NULL,
+            date        TEXT NOT NULL,   -- YYYY-MM-DD (past days only)
+            orders_json TEXT NOT NULL,   -- full order objects from /orders/v2/ordersBulk
+            cached_at   TEXT NOT NULL,
+            PRIMARY KEY (restaurant, date)
         );
     """)
     conn.commit()
@@ -257,6 +268,30 @@ def mark_backfill_done(restaurant: str, run_date: date):
     conn.execute(
         "INSERT OR REPLACE INTO backfill_log (restaurant, run_date, completed_at) VALUES (?,?,?)",
         (restaurant, run_date.isoformat(), datetime.utcnow().isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+
+# ── cached orders (bulk) ───────────────────────────────────────────────────
+
+def get_cached_orders(restaurant: str, day: date) -> list | None:
+    """Return cached raw order list for a past day, or None if not cached."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT orders_json FROM cached_orders WHERE restaurant=? AND date=?",
+        (restaurant, day.isoformat())
+    ).fetchone()
+    conn.close()
+    return json.loads(row["orders_json"]) if row else None
+
+
+def save_cached_orders(restaurant: str, day: date, orders: list):
+    """Save raw order list for a past day. Permanent — past orders never change."""
+    conn = _connect()
+    conn.execute(
+        "INSERT OR REPLACE INTO cached_orders (restaurant, date, orders_json, cached_at) VALUES (?,?,?,?)",
+        (restaurant, day.isoformat(), json.dumps(orders), datetime.utcnow().isoformat())
     )
     conn.commit()
     conn.close()

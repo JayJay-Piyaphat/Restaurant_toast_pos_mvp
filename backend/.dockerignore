@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+.env
+revenue_cache.db
+.claude/
